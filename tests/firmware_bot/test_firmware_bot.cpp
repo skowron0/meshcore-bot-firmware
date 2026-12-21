@@ -211,9 +211,11 @@ static void test_bot_prefs_validation_and_command_mask() {
   assert(strcmp(prefs.bot_channel, "#bot") == 0);
   assert((prefs.command_mask & ~BOT_COMMAND_MASK_ALL) == 0);
   assert(BotPrefsCodec::channelNameValid("#ops", false));
-  assert(!BotPrefsCodec::channelNameValid("ops", false));
+  assert(BotPrefsCodec::channelNameValid("ops", false));  // private channels may have any name
+  assert(!BotPrefsCodec::channelNameValid("#", false));
+  assert(!BotPrefsCodec::channelNameValid("two words", false));
+  assert(!BotPrefsCodec::channelNameValid("", false));
   assert(BotPrefsCodec::channelNameValid("Public", true));
-  assert(!BotPrefsCodec::channelNameValid("#Public", true));
   assert(!BotPrefsCodec::channelNameValid("#abcdefghijklmnopqrstuvw", false));
 
   BotPrefs duplicate_channels;
@@ -655,7 +657,7 @@ static void test_command_outputs() {
 
   result = run_command("!about", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
-  assert(strstr(out, "Colorado Mesh firmware bot") != NULL);
+  assert(strstr(out, "MeshCore firmware bot") != NULL);
 
   result = run_command("!help", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
@@ -798,7 +800,7 @@ static void test_command_outputs() {
 
   result = run_command("!channels", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
-  assert(strcmp(out, "Channels: bot #bot | testing #testing | emergency #emergency | public Public (4 total)") == 0);
+  assert(strcmp(out, "Channels: reply #bot #testing | emergency #emergency | public Public (4 total)") == 0);
 
   result = run_command("!status", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
@@ -1063,7 +1065,7 @@ static void test_command_truncation() {
   char out[12];
   BotCommandResult result = run_command("!about", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_TRUNCATED);
-  assert(strcmp(out, "Colorado Me") == 0);
+  assert(strcmp(out, "MeshCore fi") == 0);
   assert(result.text_len == strlen(out));
 
   result = run_command("!ping", NULL, 0);
@@ -1850,6 +1852,119 @@ static void test_response_coordinator_rejects_non_normal() {
                                        0, 0, &scheduled, &due) == BOT_COORDINATOR_NOT_NORMAL);
 }
 
+static void test_configurable_reply_channels() {
+  BotPrefs prefs;
+  BotPrefsCodec::defaults(prefs);
+  const char* names[] = {"#witkowo", "Turek", "#bot", "#testing"};
+  assert(BotPrefsCodec::setReplyChannels(prefs, names, 4));
+  assert(strcmp(prefs.bot_channel, "#witkowo") == 0);
+  assert(strcmp(prefs.testing_channel, "Turek") == 0);
+  assert(strcmp(prefs.extra_channels[0], "#bot") == 0);
+  assert(strcmp(prefs.extra_channels[1], "#testing") == 0);
+  assert(BotPolicy::classifyChannel("#witkowo", 8, false, prefs) == BOT_CHANNEL_BOT);
+  assert(BotPolicy::classifyChannel("turek", 5, false, prefs) == BOT_CHANNEL_TESTING);
+  assert(BotPolicy::classifyChannel("#BOT", 4, false, prefs) == BOT_CHANNEL_BOT);
+  assert(BotPolicy::classifyChannel("#testing", 8, false, prefs) == BOT_CHANNEL_BOT);
+  assert(BotPolicy::classifyChannel("#other", 6, false, prefs) == BOT_CHANNEL_OTHER);
+  assert(BotPrefsCodec::isReplyChannel(prefs, "Witkowo"));
+
+  const char* one[] = {"#pl-bot"};
+  assert(BotPrefsCodec::setReplyChannels(prefs, one, 1));
+  assert(prefs.testing_channel[0] == 0 && prefs.extra_channels[0][0] == 0 && prefs.extra_channels[1][0] == 0);
+  assert(BotPolicy::classifyChannel("#testing", 8, false, prefs) == BOT_CHANNEL_OTHER);
+  BotPrefsCodec::validate(prefs);
+  assert(strcmp(prefs.bot_channel, "#pl-bot") == 0 && prefs.testing_channel[0] == 0);
+
+  const char* dup[] = {"#a", "#A"};
+  assert(!BotPrefsCodec::setReplyChannels(prefs, dup, 2));
+  const char* clash[] = {"#emergency"};
+  assert(!BotPrefsCodec::setReplyChannels(prefs, clash, 1));
+  const char* too_many[] = {"#a", "#b", "#c", "#d", "#e"};
+  assert(!BotPrefsCodec::setReplyChannels(prefs, too_many, 5));
+  assert(strcmp(prefs.bot_channel, "#pl-bot") == 0);
+
+  // emergency forwarding can be switched off
+  prefs.emergency_channel[0] = 0;
+  assert(BotPrefsCodec::channelConfigValid(prefs));
+  BotPrefsCodec::validate(prefs);
+  assert(prefs.emergency_channel[0] == 0);
+  assert(BotPolicy::classifyChannel("#emergency", 10, false, prefs) == BOT_CHANNEL_OTHER);
+}
+
+static void test_reply_templates() {
+  BotPrefs prefs;
+  BotPrefsCodec::defaults(prefs);
+  assert(strcmp(prefs.ping_reply, BOT_DEFAULT_PING_REPLY) == 0);
+  assert(BotPrefsCodec::setPingReply(prefs, "Pong z Witkowa {user}"));
+  assert(BotPrefsCodec::setAboutText(prefs, "Bot {name}, Turek"));
+
+  BotCommandContext context = make_context();
+  context.prefs = &prefs;
+  BotCommand command;
+  char out[BOT_MAX_RESPONSE_LEN + 1];
+  assert(FirmwareBot::parseCommand("!ping", 5, &command));
+  BotCommandResult result = BotCommands::executeCommand(command, context, out, sizeof(out));
+  assert(result.code == BOT_COMMAND_RESULT_OK);
+  assert(strcmp(out, "Pong z Witkowa") == 0);  // no sender -> mention dropped, trailing space trimmed
+  strncpy(context.response_target, "alice", sizeof(context.response_target) - 1);
+  result = BotCommands::executeCommand(command, context, out, sizeof(out));
+  assert(strcmp(out, "Pong z Witkowa @[alice]") == 0);
+  assert(result.text_len == strlen(out));
+
+  assert(FirmwareBot::parseCommand("!about", 6, &command));
+  BotCommands::executeCommand(command, context, out, sizeof(out));
+  assert(strcmp(out, "Bot cm-bot, Turek") == 0);
+
+  char too_long[BOT_MAX_PING_REPLY_LEN + 2];
+  memset(too_long, 'x', sizeof(too_long) - 1);
+  too_long[sizeof(too_long) - 1] = 0;
+  assert(!BotPrefsCodec::setPingReply(prefs, too_long));
+  assert(BotPrefsCodec::setPingReply(prefs, ""));
+  assert(strcmp(prefs.ping_reply, BOT_DEFAULT_PING_REPLY) == 0);
+
+  // channels command lists extra reply channels
+  const char* names[] = {"#bot", "#testing", "#witkowo"};
+  assert(BotPrefsCodec::setReplyChannels(prefs, names, 3));
+  context.prefs = &prefs;
+  assert(FirmwareBot::parseCommand("!channels", 9, &command));
+  BotCommands::executeCommand(command, context, out, sizeof(out));
+  assert(strcmp(out, "Channels: reply #bot #testing #witkowo | emergency #emergency | public Public (4 total)") == 0);
+}
+
+static void test_bot_prefs_v8_round_trip_and_v7_migration() {
+  BotPrefs prefs;
+  BotPrefsCodec::defaults(prefs);
+  const char* names[] = {"#a", "#b", "#c", "#d"};
+  assert(BotPrefsCodec::setReplyChannels(prefs, names, 4));
+  assert(BotPrefsCodec::setPingReply(prefs, "Pong z Turku"));
+  uint8_t data[BOT_PREFS_SERIALIZED_SIZE];
+  assert(BotPrefsCodec::serialize(prefs, data, sizeof(data)));
+  BotPrefs loaded;
+  assert(BotPrefsCodec::deserialize(data, sizeof(data), loaded));
+  assert(strcmp(loaded.extra_channels[1], "#d") == 0);
+  assert(strcmp(loaded.ping_reply, "Pong z Turku") == 0);
+
+  // Build a v7 image: same prefix, old version/length, checksum over the old length.
+  uint8_t v7[BOT_PREFS_V7_SERIALIZED_SIZE];
+  memcpy(v7, data, sizeof(v7));
+  v7[4] = BOT_PREFS_V7_VERSION; v7[5] = 0;
+  v7[6] = (uint8_t)(BOT_PREFS_V7_SERIALIZED_SIZE & 0xFF); v7[7] = (uint8_t)(BOT_PREFS_V7_SERIALIZED_SIZE >> 8);
+  uint32_t hash = 2166136261UL;
+  for (size_t i = 12; i < sizeof(v7); i++) { hash ^= v7[i]; hash *= 16777619UL; }
+  v7[8] = (uint8_t)hash; v7[9] = (uint8_t)(hash >> 8); v7[10] = (uint8_t)(hash >> 16); v7[11] = (uint8_t)(hash >> 24);
+  BotPrefs migrated;
+  assert(BotPrefsCodec::deserialize(v7, sizeof(v7), migrated));
+  assert(strcmp(migrated.bot_channel, "#a") == 0);
+  assert(strcmp(migrated.testing_channel, "#b") == 0);
+  assert(migrated.extra_channels[0][0] == 0);
+  assert(strcmp(migrated.ping_reply, BOT_DEFAULT_PING_REPLY) == 0);
+  assert(strcmp(migrated.about_text, BOT_DEFAULT_ABOUT_TEXT) == 0);
+
+  // a v8 header with the v7 length is rejected
+  v7[4] = BOT_PREFS_VERSION;
+  assert(!BotPrefsCodec::deserialize(v7, sizeof(v7), migrated));
+}
+
 int main() {
   test_command_registry();
   test_channel_policy();
@@ -1860,6 +1975,9 @@ int main() {
   test_unknown_command_runtime_gate();
   test_bot_prefs_known_bot_helpers();
   test_prefs_aware_channel_policy();
+  test_configurable_reply_channels();
+  test_reply_templates();
+  test_bot_prefs_v8_round_trip_and_v7_migration();
   test_normalize_text();
   test_normalize_truncation();
   test_parse_command();

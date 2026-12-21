@@ -6,6 +6,25 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the MeshCore backend from 1.17.1 (`d9296435`) to 1.19.0 (`a2921870`). The Colorado
+  patch queue (cmesh-bot-v0.2.3) is squashed into one patch and ported; companion `NodePrefs`
+  now lives in `src/helpers/CompanionNodePrefs.h` and is namespaced the same way.
+- Upstream 1.19 forwards unsolicited contact responses to the app as a bounded binary push;
+  the packet-safety test now asserts that behaviour instead of dropping them.
+- Bot time replies follow the node's `tz.offset` preference; the build-time
+  `BOT_LOCAL_TIME_OFFSET_SECONDS=-21600` production flag was removed.
+
+### Added
+
+- `bot ...` commands run through the regular companion CLI (`handleCommand`), so they work
+  from the app's CLI screen and remote admin, not only the rescue serial console.
+- `bot reply` (up to four reply channels, names without `#` allowed), `bot emergency <ch|off>`,
+  `bot public`, `bot pong` and `bot about` with `{name}` / `{user}` placeholders, `bot defaults`.
+- `scripts/update-meshcore.sh` to rebase the patch queue onto a new upstream ref.
+- Bot prefs v8; v7 files are migrated on load (new fields take defaults).
+
 ## [cmesh-bot-v0.2.3] - 2026-10-12
 
 ### Changed

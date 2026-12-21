@@ -1,7 +1,7 @@
-# Colorado Mesh Bot Firmware
+# MeshCore Bot Firmware (fork of Colorado Mesh)
 
-[![Firmware Build](https://github.com/Colorado-Mesh/meshcore-bot-firmware/actions/workflows/firmware-build.yml/badge.svg)](https://github.com/Colorado-Mesh/meshcore-bot-firmware/actions/workflows/firmware-build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/Colorado-Mesh/meshcore-bot-firmware?include_prereleases&sort=semver)](https://github.com/Colorado-Mesh/meshcore-bot-firmware/releases)
+[![Firmware Build](https://github.com/skowron0/meshcore-bot-firmware/actions/workflows/firmware-build.yml/badge.svg)](https://github.com/skowron0/meshcore-bot-firmware/actions/workflows/firmware-build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/skowron0/meshcore-bot-firmware?include_prereleases&sort=semver)](https://github.com/skowron0/meshcore-bot-firmware/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Companion-radio firmware for the Colorado Mesh community, built on top of
@@ -12,6 +12,62 @@ coordination so nearby Colorado bots don't all reply at once.
 
 The bot runs entirely on-device: no internet, no companion-app bridge, no
 cloud. Useful as a low-friction probe / utility node on the Colorado mesh.
+
+> **Fork `skowron0`** — baza MeshCore **1.19.0**, bot z [Colorado-Mesh/meshcore-bot-firmware](https://github.com/Colorado-Mesh/meshcore-bot-firmware)
+> (cmesh-bot-v0.2.3). Jeden firmware dla wszystkich węzłów: kanały i teksty odpowiedzi ustawia się z CLI,
+> bez rekompilacji.
+
+## Konfiguracja bota (PL)
+
+Komendy `bot ...` działają z każdego CLI węzła: ekran CLI w aplikacji MeshCore, zdalne zarządzanie
+(dla kontaktów z uprawnieniem do CLI) oraz konsola szeregowa. Ustawienia zapisują się od razu
+w pamięci flash i przetrwają restart oraz aktualizację firmware.
+
+| Komenda | Co robi |
+|---|---|
+| `bot` | Podsumowanie: włączony?, kanały, tekst ponga |
+| `bot on` / `bot off` | Włącza/wyłącza bota (przekazywanie emergency działa dalej, jeśli ustawione) |
+| `bot reply <k1> [k2] [k3] [k4]` | Kanały, na których bot odpowiada (maks. 4). Nazwy bez spacji, `#` opcjonalny |
+| `bot emergency <kanał\|off>` | Kanał alarmowy przekazywany na kanał publiczny, `off` wyłącza |
+| `bot public <kanał>` | Kanał publiczny (cel przekazywania emergency) |
+| `bot pong <tekst>` | Odpowiedź na `ping`, np. `bot pong Pong z Witkowa {user}` |
+| `bot about <tekst>` | Odpowiedź na `about` |
+| `bot pong reset` / `bot about reset` | Przywraca tekst domyślny |
+| `bot commands [enable\|disable <nazwa>]` | Lista wyłączonych komend / włączanie i wyłączanie |
+| `bot known [add <hex12> [etykieta]\|remove <hex12>]` | Lista „znanych botów” do koordynacji odpowiedzi |
+| `bot delay <base_ms> <jitter_ms>`, `bot advert <local_ms> <flood_ms>` | Opóźnienia odpowiedzi i interwały advertów |
+| `bot stats`, `bot defaults`, `bot help` | Statystyki, reset ustawień bota, pomoc |
+
+W tekstach `{name}` wstawia nazwę węzła, a `{user}` wzmiankę `@[nadawca]`.
+Godzinę w `time`/`test` bot bierze z ustawienia węzła `set tz.offset <godziny>` (zimą `1`, latem `2`).
+
+Przykład dla dwóch węzłów z tym samym plikiem firmware:
+
+```
+set name Bot Witkowo            set name Bot Turek
+bot reply #bot #witkowo         bot reply #bot #turek
+bot pong Pong z Witkowa {user}  bot pong Pong z Turku {user}
+bot emergency off               bot emergency off
+set tz.offset 1                 set tz.offset 1
+```
+
+Bot reaguje tylko na kanały, które ma dodane w aplikacji (klucze kanałów nadal dodaje się w aplikacji).
+Jeśli dwa boty słyszą to samo `ping` na tym samym kanale, koordynator celowo puszcza tylko
+odpowiedź bliższego (mniej hopów), żeby nie spamować kanału.
+
+### Aktualizacja bazy MeshCore
+
+```sh
+git submodule update --init
+bash scripts/update-meshcore.sh repeater-v1.20.0   # dowolny tag/gałąź/commit z meshcore-dev/MeshCore
+# przy konfliktach: popraw pliki w vendor/MeshCore, git -C vendor/MeshCore add ..., potem:
+bash scripts/update-meshcore.sh --continue
+bash scripts/verify.sh --no-build && git commit -m "Update MeshCore base to ..."
+```
+
+Skrypt przenosi kolejkę łatek (`patches/meshcore/`) na nową bazę, eksportuje ją ponownie i przypina
+submoduł. Po wypchnięciu CI zbuduje reprezentatywne płytki.
+
 
 ## What's different from upstream MeshCore
 
@@ -47,7 +103,7 @@ minus a short exclusion list of BLE variants that don't fit flash (see
 pin, across ESP32, NRF52, RP2040, and STM32 platforms (Heltec V3, RAK 4631,
 LilyGo T-Echo, T-Beam, T-Deck, Xiao S3, Nano G2, ThinkNode, Meshtiny, Pico W,
 and many more). See the
-[latest release assets](https://github.com/Colorado-Mesh/meshcore-bot-firmware/releases/latest)
+[latest release assets](https://github.com/skowron0/meshcore-bot-firmware/releases/latest)
 for the full list.
 
 PR CI builds a smaller "representative" matrix (Heltec V3 USB+BLE, RAK 4631
@@ -63,14 +119,14 @@ Three ways to flash:
 1. Open [flasher.meshcore.io](https://flasher.meshcore.io) in Chrome/Edge.
 2. Pick "Custom firmware" and drag in the `*-merged.bin` (ESP32) or `*.uf2`
    (NRF52) file from the
-   [latest release](https://github.com/Colorado-Mesh/meshcore-bot-firmware/releases/latest)
+   [latest release](https://github.com/skowron0/meshcore-bot-firmware/releases/latest)
    for your board.
 3. Plug the board in, click "Connect", and flash.
 
 ### PlatformIO (from source)
 
 ```sh
-git clone --recurse-submodules https://github.com/Colorado-Mesh/meshcore-bot-firmware.git
+git clone --recurse-submodules https://github.com/skowron0/meshcore-bot-firmware.git
 cd meshcore-bot-firmware
 python3 -m venv .venv && .venv/bin/python -m pip install --upgrade platformio
 bash scripts/apply-patches.sh
@@ -145,7 +201,7 @@ Make firmware changes inside `vendor/MeshCore`, commit them in the submodule
 worktree, then export the patch queue:
 
 ```sh
-bash scripts/export-patches.sh d9296435
+bash scripts/export-patches.sh $(git ls-tree HEAD vendor/MeshCore | awk '{print $3}')
 ```
 
 Build the eight representative companion environments and write size reports:

@@ -20,8 +20,12 @@ struct TestSerial {
     last_len = len;
   }
 };
+struct TestListener {  // MeshCore 1.19 hands unhandled responses to an optional listener first
+  bool onUnhandledResponse(const ContactInfo&, uint32_t, const uint8_t*, uint8_t) { return false; }
+};
 class MyMesh {
 public:
+  TestListener* _listener = nullptr;
   uint8_t out_frame[MAX_FRAME_SIZE + 1] = {};
   uint8_t canary[16];
   uint32_t pending_login = 0, pending_status = 0, pending_telemetry = 0, pending_req = 0;
@@ -59,9 +63,15 @@ void test_contact_response_bounds() {
     assert(mesh.serial.writes == 1);
   }
   memset(data, 0, sizeof(data));
+  // MeshCore 1.19 forwards unsolicited responses (e.g. pushed telemetry) to the app as a raw,
+  // bounded binary push; they must never be mistaken for a pending request (pending_req == 0).
   mesh.onContactResponse(contact, data, 16);
-  assert(mesh.serial.writes == 1);  // no unsolicited tag-zero responses
+  assert(mesh.serial.writes == 2 && mesh.serial.last_len == 2 + 16);
+  assert(mesh.out_frame[0] == PUSH_CODE_BINARY_RESPONSE);
+  mesh.onContactResponse(contact, data, 172);
+  assert(mesh.serial.writes == 3 && mesh.serial.last_len == 2 + 172);
+  for (uint8_t b : mesh.canary) assert(b == 0xA5);
   memcpy(&mesh.pending_login, contact.id.pub_key, 4);
   mesh.onContactResponse(contact, data, 4);
-  assert(mesh.serial.writes == 2 && mesh.out_frame[0] == PUSH_CODE_LOGIN_FAIL);
+  assert(mesh.serial.writes == 4 && mesh.out_frame[0] == PUSH_CODE_LOGIN_FAIL);
 }

@@ -1,0 +1,979 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: forge <bot@local>
+Date: Mon, 21 Dec 2026 19:58:03 +0100
+Subject: [PATCH 2/2] Configurable bot reply channels, ping/about texts and bot
+ CLI over handleCommand
+
+- bot reply <ch1> [ch2] [ch3] [ch4]: up to four channels the bot answers on;
+  channel names no longer need a leading '#'
+- bot emergency <ch|off>, bot public <ch>
+- bot pong / bot about <text|reset> with {name} and {user} placeholders
+- bot ... is handled inside handleCommand(), so it works from the USB CLI,
+  the app's CLI screen and remote admin, not only the rescue console
+- bot time follows the node's tz.offset instead of a build-time offset
+- BotPrefs v8 (appended fields), v7 files are migrated on load
+---
+ examples/companion_radio/BotCommands.cpp |  71 +++++-
+ examples/companion_radio/BotPolicy.cpp   |   8 +-
+ examples/companion_radio/BotPrefs.cpp    | 126 +++++++++--
+ examples/companion_radio/BotPrefs.h      |   5 +
+ examples/companion_radio/BotTypes.h      |  26 ++-
+ examples/companion_radio/DataStore.cpp   |   6 +-
+ examples/companion_radio/FirmwareBot.cpp |  15 +-
+ examples/companion_radio/FirmwareBot.h   |   3 +
+ examples/companion_radio/MyMesh.cpp      | 273 ++++++++++++++++-------
+ examples/companion_radio/MyMesh.h        |   4 +-
+ platformio.ini                           |   1 -
+ 11 files changed, 414 insertions(+), 124 deletions(-)
+
+diff --git a/examples/companion_radio/BotCommands.cpp b/examples/companion_radio/BotCommands.cpp
+index 4fbbbee0..52a990c6 100644
+--- a/examples/companion_radio/BotCommands.cpp
++++ b/examples/companion_radio/BotCommands.cpp
+@@ -72,6 +72,47 @@ BotCommandResult writeFormatted(char* output, size_t output_len, const char* for
+   return makeResult((size_t)n >= output_len ? BOT_COMMAND_RESULT_TRUNCATED : BOT_COMMAND_RESULT_OK, written);
+ }
+ 
++// Expand a reply template: {name} -> node name, {user} -> "@[sender]" (or empty when unknown).
++BotCommandResult writeTemplate(char* output, size_t output_len, const char* tmpl, const BotCommandContext& context) {
++  if (!output || output_len == 0) return makeResult(BOT_COMMAND_RESULT_NO_SPACE, 0);
++  size_t pos = 0;
++  bool truncated = false;
++  const char* p = tmpl ? tmpl : "";
++  while (*p) {
++    const char* insert = NULL;
++    char mention[BOT_MAX_SENDER_NAME_LEN + 4];
++    size_t skip = 0;
++    if (strncmp(p, "{name}", 6) == 0) {
++      insert = context.node_name[0] ? context.node_name : "bot";
++      skip = 6;
++    } else if (strncmp(p, "{user}", 6) == 0) {
++      mention[0] = 0;
++      if (context.response_target[0]) snprintf(mention, sizeof(mention), "@[%s]", context.response_target);
++      insert = mention;
++      skip = 6;
++    }
++    if (insert) {
++      for (const char* q = insert; *q; q++) {
++        if (pos + 1 >= output_len) { truncated = true; break; }
++        output[pos++] = *q;
++      }
++      p += skip;
++    } else {
++      if (pos + 1 >= output_len) { truncated = true; break; }
++      output[pos++] = *p++;
++    }
++    if (truncated) break;
++  }
++  // collapse a leading/trailing space left by an empty {user}
++  size_t start = 0;
++  while (start < pos && output[start] == ' ') start++;
++  while (pos > start && output[pos - 1] == ' ') pos--;
++  if (start > 0) memmove(output, output + start, pos - start);
++  pos -= start;
++  output[pos] = 0;
++  return makeResult(truncated ? BOT_COMMAND_RESULT_TRUNCATED : BOT_COMMAND_RESULT_OK, pos);
++}
++
+ void appendText(char* output, size_t output_len, size_t* pos, const char* text) {
+   if (!output || output_len == 0 || !pos || !text) return;
+   for (size_t i = 0; text[i] != 0; i++) {
+@@ -628,7 +669,7 @@ BotCommandResult executeCommand(const BotCommand& command, const BotCommandConte
+     case BOT_COMMAND_CMD:
+       return executeCmd(command, output, output_len);
+     case BOT_COMMAND_PING:
+-      return writeText(output, output_len, "Pong!");
++      return writeTemplate(output, output_len, context.prefs ? context.prefs->ping_reply : BOT_DEFAULT_PING_REPLY, context);
+     case BOT_COMMAND_TEST:
+       return executeTest(command, context, output, output_len);
+     case BOT_COMMAND_HELLO: {
+@@ -638,7 +679,7 @@ BotCommandResult executeCommand(const BotCommand& command, const BotCommandConte
+       return writeFormatted(output, output_len, "Hello from %s", node);
+     }
+     case BOT_COMMAND_ABOUT:
+-      return writeText(output, output_len, "Colorado Mesh firmware bot: local commands only, no internet required.");
++      return writeTemplate(output, output_len, context.prefs ? context.prefs->about_text : BOT_DEFAULT_ABOUT_TEXT, context);
+     case BOT_COMMAND_ROLL:
+       return executeRoll(command, context, output, output_len);
+     case BOT_COMMAND_DICE:
+@@ -660,12 +701,28 @@ BotCommandResult executeCommand(const BotCommand& command, const BotCommandConte
+                             (unsigned long)context.storage_total_kb, (unsigned long)context.observed_messages,
+                             (unsigned long)context.sent_messages, (unsigned long)context.send_failures);
+     }
+-    case BOT_COMMAND_CHANNELS:
+-      return writeFormatted(output, output_len, "Channels: bot %s | testing %s | emergency %s | public %s (%u total)",
+-                            context.bot_channel[0] ? context.bot_channel : "#bot",
+-                            context.testing_channel[0] ? context.testing_channel : "#testing",
+-                            context.emergency_channel[0] ? context.emergency_channel : "#emergency",
++    case BOT_COMMAND_CHANNELS: {
++      char reply_list[(BOT_MAX_CHANNEL_NAME_LEN + 1) * BOT_REPLY_CHANNEL_SLOTS + 1];
++      size_t list_pos = 0;
++      const char* names[BOT_REPLY_CHANNEL_SLOTS];
++      size_t name_count = 0;
++      names[name_count++] = context.bot_channel[0] ? context.bot_channel : "#bot";
++      if (context.testing_channel[0]) names[name_count++] = context.testing_channel;
++      if (context.prefs) {
++        for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++          if (context.prefs->extra_channels[i][0]) names[name_count++] = context.prefs->extra_channels[i];
++        }
++      }
++      reply_list[0] = 0;
++      for (size_t i = 0; i < name_count; i++) {
++        int n = snprintf(&reply_list[list_pos], sizeof(reply_list) - list_pos, "%s%s", i ? " " : "", names[i]);
++        if (n < 0 || (size_t)n >= sizeof(reply_list) - list_pos) break;
++        list_pos += (size_t)n;
++      }
++      return writeFormatted(output, output_len, "Channels: reply %s | emergency %s | public %s (%u total)", reply_list,
++                            context.emergency_channel[0] ? context.emergency_channel : "off",
+                             context.public_channel[0] ? context.public_channel : "Public", (unsigned)context.channel_count);
++    }
+     case BOT_COMMAND_VERSION:
+       return writeFormatted(output, output_len, "Firmware %s built %s", context.firmware_version[0] ? context.firmware_version : "unknown",
+                             context.firmware_build_date[0] ? context.firmware_build_date : "unknown");
+diff --git a/examples/companion_radio/BotPolicy.cpp b/examples/companion_radio/BotPolicy.cpp
+index 7d0e6029..1d574f03 100644
+--- a/examples/companion_radio/BotPolicy.cpp
++++ b/examples/companion_radio/BotPolicy.cpp
+@@ -6,7 +6,7 @@
+ namespace {
+ 
+ bool equalsIgnoreCase(const char* value, size_t len, const char* expected) {
+-  if (!value || !expected) return false;
++  if (!value || !expected || expected[0] == 0) return false;
+ 
+   if (len > 0 && value[0] == '#') {
+     value++;
+@@ -54,7 +54,11 @@ BotChannelKind classifyChannel(const char* name, size_t len, bool direct_message
+   if (equalsExact(name, len, prefs.public_channel)) return BOT_CHANNEL_PUBLIC;
+   if (equalsIgnoreCase(name, len, prefs.bot_channel)) return BOT_CHANNEL_BOT;
+   if (equalsIgnoreCase(name, len, prefs.testing_channel)) return BOT_CHANNEL_TESTING;
+-  if (equalsExact(name, len, prefs.emergency_channel)) return BOT_CHANNEL_EMERGENCY;
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    // Extra reply channels behave like the bot channel; coordination stays scoped by channel name.
++    if (equalsIgnoreCase(name, len, prefs.extra_channels[i])) return BOT_CHANNEL_BOT;
++  }
++  if (prefs.emergency_channel[0] && equalsExact(name, len, prefs.emergency_channel)) return BOT_CHANNEL_EMERGENCY;
+   return BOT_CHANNEL_OTHER;
+ }
+ 
+diff --git a/examples/companion_radio/BotPrefs.cpp b/examples/companion_radio/BotPrefs.cpp
+index 782eaa19..4e5fbcbd 100644
+--- a/examples/companion_radio/BotPrefs.cpp
++++ b/examples/companion_radio/BotPrefs.cpp
+@@ -22,9 +22,12 @@ void copyString(char* dest, size_t dest_len, const char* src) {
+   dest[len] = 0;
+ }
+ 
++// Compare channel names ignoring case and a leading '#'.
+ bool channelNameEqual(const char* lhs, const char* rhs) {
+   size_t lhs_len = boundedStrLen(lhs, BOT_MAX_CHANNEL_NAME_LEN + 1);
+   size_t rhs_len = boundedStrLen(rhs, BOT_MAX_CHANNEL_NAME_LEN + 1);
++  if (lhs_len > 0 && lhs[0] == '#') { lhs++; lhs_len--; }
++  if (rhs_len > 0 && rhs[0] == '#') { rhs++; rhs_len--; }
+   if (lhs_len != rhs_len || lhs_len == 0) return false;
+   for (size_t i = 0; i < lhs_len; i++) {
+     if (tolower((unsigned char)lhs[i]) != tolower((unsigned char)rhs[i])) return false;
+@@ -32,11 +35,24 @@ bool channelNameEqual(const char* lhs, const char* rhs) {
+   return true;
+ }
+ 
+-bool channelHasShape(const char* value, bool public_channel) {
++// Any printable name without spaces, 1..BOT_MAX_CHANNEL_NAME_LEN chars ("#" alone is rejected).
++bool channelHasShape(const char* value, bool /*public_channel*/) {
+   size_t len = boundedStrLen(value, BOT_MAX_CHANNEL_NAME_LEN + 1);
+   if (len == 0 || len > BOT_MAX_CHANNEL_NAME_LEN) return false;
+-  if (public_channel) return value[0] != '#';
+-  return value[0] == '#' && len > 1;
++  if (value[0] == '#' && len == 1) return false;
++  for (size_t i = 0; i < len; i++) {
++    unsigned char c = (unsigned char)value[i];
++    if (c <= ' ' || c == 0x7F) return false;
++  }
++  return true;
++}
++
++bool optionalChannelValid(const char* value) {
++  return value[0] == 0 || channelHasShape(value, false);
++}
++
++void copyTemplate(char* dest, size_t dest_len, const char* src, const char* fallback) {
++  copyString(dest, dest_len, (src && src[0]) ? src : fallback);
+ }
+ 
+ uint32_t checksumBytes(const uint8_t* data, size_t len) {
+@@ -130,6 +146,8 @@ void defaults(BotPrefs& prefs) {
+   copyString(prefs.testing_channel, sizeof(prefs.testing_channel), "#testing");
+   copyString(prefs.emergency_channel, sizeof(prefs.emergency_channel), "#emergency");
+   copyString(prefs.public_channel, sizeof(prefs.public_channel), "Public");
++  copyString(prefs.ping_reply, sizeof(prefs.ping_reply), BOT_DEFAULT_PING_REPLY);
++  copyString(prefs.about_text, sizeof(prefs.about_text), BOT_DEFAULT_ABOUT_TEXT);
+ }
+ 
+ void validate(BotPrefs& prefs) {
+@@ -143,20 +161,29 @@ void validate(BotPrefs& prefs) {
+   if (prefs.max_response_parts == 0 || prefs.max_response_parts > BOT_EMERGENCY_MAX_PARTS) {
+     prefs.max_response_parts = BOT_EMERGENCY_MAX_PARTS;
+   }
+-  if (!channelHasShape(prefs.bot_channel, false)) copyString(prefs.bot_channel, sizeof(prefs.bot_channel), "#bot");
+-  if (!channelHasShape(prefs.testing_channel, false)) copyString(prefs.testing_channel, sizeof(prefs.testing_channel), "#testing");
+-  if (!channelHasShape(prefs.emergency_channel, false)) copyString(prefs.emergency_channel, sizeof(prefs.emergency_channel), "#emergency");
+-  if (!channelHasShape(prefs.public_channel, true)) copyString(prefs.public_channel, sizeof(prefs.public_channel), "Public");
+   prefs.bot_channel[BOT_MAX_CHANNEL_NAME_LEN] = 0;
+   prefs.testing_channel[BOT_MAX_CHANNEL_NAME_LEN] = 0;
+   prefs.emergency_channel[BOT_MAX_CHANNEL_NAME_LEN] = 0;
+   prefs.public_channel[BOT_MAX_CHANNEL_NAME_LEN] = 0;
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    prefs.extra_channels[i][BOT_MAX_CHANNEL_NAME_LEN] = 0;
++    if (!optionalChannelValid(prefs.extra_channels[i])) prefs.extra_channels[i][0] = 0;
++  }
++  if (!channelHasShape(prefs.bot_channel, false)) copyString(prefs.bot_channel, sizeof(prefs.bot_channel), "#bot");
++  if (!optionalChannelValid(prefs.testing_channel)) prefs.testing_channel[0] = 0;
++  if (!optionalChannelValid(prefs.emergency_channel)) prefs.emergency_channel[0] = 0;
++  if (!channelHasShape(prefs.public_channel, true)) copyString(prefs.public_channel, sizeof(prefs.public_channel), "Public");
+   if (!channelConfigValid(prefs)) {
+     copyString(prefs.bot_channel, sizeof(prefs.bot_channel), "#bot");
+     copyString(prefs.testing_channel, sizeof(prefs.testing_channel), "#testing");
+     copyString(prefs.emergency_channel, sizeof(prefs.emergency_channel), "#emergency");
+     copyString(prefs.public_channel, sizeof(prefs.public_channel), "Public");
++    memset(prefs.extra_channels, 0, sizeof(prefs.extra_channels));
+   }
++  prefs.ping_reply[BOT_MAX_PING_REPLY_LEN] = 0;
++  prefs.about_text[BOT_MAX_ABOUT_TEXT_LEN] = 0;
++  if (prefs.ping_reply[0] == 0) copyString(prefs.ping_reply, sizeof(prefs.ping_reply), BOT_DEFAULT_PING_REPLY);
++  if (prefs.about_text[0] == 0) copyString(prefs.about_text, sizeof(prefs.about_text), BOT_DEFAULT_ABOUT_TEXT);
+   for (size_t i = 0; i < BOT_KNOWN_BOT_SLOTS; i++) {
+     prefs.known_bots[i].flags &= BOT_KNOWN_BOT_FLAG_SUPPRESS_NORMAL;
+     prefs.known_bots[i].label[BOT_KNOWN_BOT_LABEL_LEN - 1] = 0;
+@@ -168,14 +195,58 @@ bool channelNameValid(const char* value, bool public_channel) {
+ }
+ 
+ bool channelConfigValid(const BotPrefs& prefs) {
+-  return channelHasShape(prefs.bot_channel, false) && channelHasShape(prefs.testing_channel, false) &&
+-         channelHasShape(prefs.emergency_channel, false) && channelHasShape(prefs.public_channel, true) &&
+-         !channelNameEqual(prefs.bot_channel, prefs.testing_channel) &&
+-         !channelNameEqual(prefs.bot_channel, prefs.emergency_channel) &&
+-         !channelNameEqual(prefs.testing_channel, prefs.emergency_channel) &&
+-         !channelNameEqual(prefs.bot_channel, prefs.public_channel) &&
+-         !channelNameEqual(prefs.testing_channel, prefs.public_channel) &&
+-         !channelNameEqual(prefs.emergency_channel, prefs.public_channel);
++  // Required roles: bot + public. Optional roles (empty = off): testing, emergency, extra reply channels.
++  if (!channelHasShape(prefs.bot_channel, false) || !channelHasShape(prefs.public_channel, true)) return false;
++  if (!optionalChannelValid(prefs.testing_channel) || !optionalChannelValid(prefs.emergency_channel)) return false;
++  const char* names[4 + BOT_EXTRA_REPLY_CHANNEL_SLOTS];
++  size_t count = 0;
++  names[count++] = prefs.bot_channel;
++  names[count++] = prefs.testing_channel;
++  names[count++] = prefs.emergency_channel;
++  names[count++] = prefs.public_channel;
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    if (!optionalChannelValid(prefs.extra_channels[i])) return false;
++    names[count++] = prefs.extra_channels[i];
++  }
++  for (size_t i = 0; i < count; i++) {
++    for (size_t j = i + 1; j < count; j++) {
++      if (channelNameEqual(names[i], names[j])) return false;  // empty names never compare equal
++    }
++  }
++  return true;
++}
++
++bool isReplyChannel(const BotPrefs& prefs, const char* name) {
++  if (channelNameEqual(name, prefs.bot_channel) || channelNameEqual(name, prefs.testing_channel)) return true;
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    if (channelNameEqual(name, prefs.extra_channels[i])) return true;
++  }
++  return false;
++}
++
++bool setReplyChannels(BotPrefs& prefs, const char* const names[], size_t count) {
++  if (!names || count == 0 || count > BOT_REPLY_CHANNEL_SLOTS) return false;
++  BotPrefs updated = prefs;
++  copyString(updated.bot_channel, sizeof(updated.bot_channel), names[0]);
++  copyString(updated.testing_channel, sizeof(updated.testing_channel), count > 1 ? names[1] : "");
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    copyString(updated.extra_channels[i], sizeof(updated.extra_channels[i]), count > 2 + i ? names[2 + i] : "");
++  }
++  if (!channelConfigValid(updated)) return false;
++  prefs = updated;
++  return true;
++}
++
++bool setPingReply(BotPrefs& prefs, const char* text) {
++  if (boundedStrLen(text, BOT_MAX_PING_REPLY_LEN + 1) > BOT_MAX_PING_REPLY_LEN) return false;
++  copyTemplate(prefs.ping_reply, sizeof(prefs.ping_reply), text, BOT_DEFAULT_PING_REPLY);
++  return true;
++}
++
++bool setAboutText(BotPrefs& prefs, const char* text) {
++  if (boundedStrLen(text, BOT_MAX_ABOUT_TEXT_LEN + 1) > BOT_MAX_ABOUT_TEXT_LEN) return false;
++  copyTemplate(prefs.about_text, sizeof(prefs.about_text), text, BOT_DEFAULT_ABOUT_TEXT);
++  return true;
+ }
+ 
+ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len) {
+@@ -212,6 +283,12 @@ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len) {
+   }
+   put32(output, pos, clean.prefs_load_failures);
+   put32(output, pos, clean.prefs_save_failures);
++  // v8 additions (appended so the v7 prefix stays readable)
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    putFixedString(output, pos, clean.extra_channels[i], BOT_MAX_CHANNEL_NAME_LEN + 1);
++  }
++  putFixedString(output, pos, clean.ping_reply, BOT_MAX_PING_REPLY_LEN + 1);
++  putFixedString(output, pos, clean.about_text, BOT_MAX_ABOUT_TEXT_LEN + 1);
+ 
+   if (pos != SERIALIZED_SIZE) return false;
+   uint32_t checksum = checksumBytes(&output[12], SERIALIZED_SIZE - 12);
+@@ -221,7 +298,7 @@ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len) {
+ }
+ 
+ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs) {
+-  if (!data || data_len != SERIALIZED_SIZE) {
++  if (!data || (data_len != SERIALIZED_SIZE && data_len != BOT_PREFS_V7_SERIALIZED_SIZE)) {
+     defaults(prefs);
+     return false;
+   }
+@@ -231,17 +308,19 @@ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs) {
+   uint16_t version = get16(data, pos);
+   uint16_t length = get16(data, pos);
+   uint32_t checksum = get32(data, pos);
+-  if (magic != BOT_PREFS_MAGIC || version != BOT_PREFS_VERSION || length != SERIALIZED_SIZE) {
++  bool is_v7 = version == BOT_PREFS_V7_VERSION && length == BOT_PREFS_V7_SERIALIZED_SIZE;
++  bool is_current = version == BOT_PREFS_VERSION && length == SERIALIZED_SIZE;
++  if (magic != BOT_PREFS_MAGIC || !(is_v7 || is_current) || length != data_len) {
+     defaults(prefs);
+     return false;
+   }
+-  if (checksumBytes(&data[12], SERIALIZED_SIZE - 12) != checksum) {
++  if (checksumBytes(&data[12], length - 12) != checksum) {
+     defaults(prefs);
+     return false;
+   }
+ 
+   BotPrefs loaded;
+-  memset(&loaded, 0, sizeof(loaded));
++  defaults(loaded);  // fields missing from older layouts keep their defaults
+   loaded.enabled = get8(data, pos) != 0;
+   loaded.normal_delay_ms = get16(data, pos);
+   loaded.normal_jitter_ms = get16(data, pos);
+@@ -263,7 +342,14 @@ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs) {
+   }
+   loaded.prefs_load_failures = get32(data, pos);
+   loaded.prefs_save_failures = get32(data, pos);
+-  if (pos != SERIALIZED_SIZE) {
++  if (is_current) {
++    for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++      getFixedString(data, pos, loaded.extra_channels[i], sizeof(loaded.extra_channels[i]));
++    }
++    getFixedString(data, pos, loaded.ping_reply, sizeof(loaded.ping_reply));
++    getFixedString(data, pos, loaded.about_text, sizeof(loaded.about_text));
++  }
++  if (pos != length) {
+     defaults(prefs);
+     return false;
+   }
+diff --git a/examples/companion_radio/BotPrefs.h b/examples/companion_radio/BotPrefs.h
+index 676f7de2..da91e8f1 100644
+--- a/examples/companion_radio/BotPrefs.h
++++ b/examples/companion_radio/BotPrefs.h
+@@ -14,6 +14,11 @@ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len);
+ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs);
+ bool channelNameValid(const char* value, bool public_channel);
+ bool channelConfigValid(const BotPrefs& prefs);
++bool isReplyChannel(const BotPrefs& prefs, const char* name);
++// names[0] becomes the main bot channel, names[1] the testing channel, the rest fill extra slots.
++bool setReplyChannels(BotPrefs& prefs, const char* const names[], size_t count);
++bool setPingReply(BotPrefs& prefs, const char* text);  // empty = restore default
++bool setAboutText(BotPrefs& prefs, const char* text);  // empty = restore default
+ 
+ uint32_t commandMaskFor(BotCommandId command_id);
+ bool commandEnabled(const BotPrefs& prefs, BotCommandId command_id);
+diff --git a/examples/companion_radio/BotTypes.h b/examples/companion_radio/BotTypes.h
+index 738b2252..f159ce29 100644
+--- a/examples/companion_radio/BotTypes.h
++++ b/examples/companion_radio/BotTypes.h
+@@ -39,14 +39,24 @@
+ #define BOT_MIN_AUTH_SENDER_KEY_PREFIX_LEN 4
+ #define BOT_KNOWN_BOT_LABEL_LEN 12
+ #define BOT_PREFS_MAGIC 0x31504642UL
+-#define BOT_PREFS_VERSION 7
++#define BOT_PREFS_VERSION 8
++#define BOT_PREFS_V7_VERSION 7
+ #define BOT_PREFS_DEFAULT_LOCAL_ADVERT_MILLIS (24UL * 60UL * 60UL * 1000UL)
+ #define BOT_PREFS_DEFAULT_FLOOD_ADVERT_MILLIS (24UL * 60UL * 60UL * 1000UL)
+ #define BOT_PREFS_INITIAL_LOCAL_ADVERT_MILLIS 60000UL
+ #define BOT_PREFS_INITIAL_FLOOD_ADVERT_MILLIS 5000UL
+ #define BOT_PREFS_MAX_DELAY_MILLIS 60000U
+ #define BOT_PREFS_MAX_ADVERT_MILLIS (7UL * 24UL * 60UL * 60UL * 1000UL)
+-#define BOT_PREFS_SERIALIZED_SIZE 296
++#define BOT_PREFS_V7_SERIALIZED_SIZE 296
++#define BOT_EXTRA_REPLY_CHANNEL_SLOTS 2
++#define BOT_REPLY_CHANNEL_SLOTS (2 + BOT_EXTRA_REPLY_CHANNEL_SLOTS)
++#define BOT_MAX_PING_REPLY_LEN 63
++#define BOT_MAX_ABOUT_TEXT_LEN 95
++#define BOT_DEFAULT_PING_REPLY "Pong!"
++#define BOT_DEFAULT_ABOUT_TEXT "MeshCore firmware bot: local commands only, no internet required."
++#define BOT_PREFS_SERIALIZED_SIZE                                                                         \
++  (BOT_PREFS_V7_SERIALIZED_SIZE + BOT_EXTRA_REPLY_CHANNEL_SLOTS * (BOT_MAX_CHANNEL_NAME_LEN + 1) + \
++   (BOT_MAX_PING_REPLY_LEN + 1) + (BOT_MAX_ABOUT_TEXT_LEN + 1))
+ #define BOT_HOP_STEP_MILLIS_DEFAULT 2000U
+ #define BOT_HOP_STEP_MILLIS_MAX 30000U
+ #define BOT_HOP_GROW_MILLIS 400UL
+@@ -222,6 +232,8 @@ struct BotResponse {
+   bool truncated;
+ };
+ 
++struct BotPrefs;
++
+ struct BotCommandContext {
+   char node_name[BOT_MAX_SENDER_NAME_LEN + 1];
+   char bot_channel[BOT_MAX_CHANNEL_NAME_LEN + 1];
+@@ -264,6 +276,7 @@ struct BotCommandContext {
+   int8_t path_snr_quarters;
+   char response_target[BOT_MAX_SENDER_NAME_LEN + 1];
+   const uint8_t* path;
++  const BotPrefs* prefs;  // optional: reply templates and extra channels
+ };
+ 
+ struct BotCommandResult {
+@@ -337,6 +350,11 @@ struct BotPrefs {
+   char testing_channel[BOT_MAX_CHANNEL_NAME_LEN + 1];
+   char emergency_channel[BOT_MAX_CHANNEL_NAME_LEN + 1];
+   char public_channel[BOT_MAX_CHANNEL_NAME_LEN + 1];
++  // Additional channels handled like the bot channel; empty slot = unused.
++  char extra_channels[BOT_EXTRA_REPLY_CHANNEL_SLOTS][BOT_MAX_CHANNEL_NAME_LEN + 1];
++  // Reply templates; {name} = this node's name, {user} = @[sender] mention (empty in DMs without a name).
++  char ping_reply[BOT_MAX_PING_REPLY_LEN + 1];
++  char about_text[BOT_MAX_ABOUT_TEXT_LEN + 1];
+   BotKnownBotEntry known_bots[BOT_KNOWN_BOT_SLOTS];
+   uint32_t prefs_load_failures;
+   uint32_t prefs_save_failures;
+@@ -362,7 +380,7 @@ static_assert(BOT_COMMAND_UNKNOWN < 32, "BotCommandId must fit uint32_t command
+ static_assert(sizeof(BotMessage) <= 264, "BotMessage RAM budget exceeded");
+ static_assert(sizeof(BotCommand) <= 120, "BotCommand RAM budget exceeded");
+ static_assert(sizeof(BotResponse) <= 184, "BotResponse RAM budget exceeded");
+-static_assert(sizeof(BotCommandContext) <= 312, "BotCommandContext RAM budget exceeded");
++static_assert(sizeof(BotCommandContext) <= 328, "BotCommandContext RAM budget exceeded");
+ static_assert(sizeof(BotCommandResult) <= 16, "BotCommandResult RAM budget exceeded");
+ static_assert(sizeof(BotCommandCooldown) <= 8, "BotCommandCooldown RAM budget exceeded");
+ static_assert(sizeof(BotKnownBotEntry) <= 24, "BotKnownBotEntry RAM budget exceeded");
+@@ -371,5 +389,5 @@ static_assert(sizeof(BotCoordinatorPending) <= 32, "BotCoordinatorPending RAM bu
+ static_assert(sizeof(BotCoordinatorRecent) <= 24, "BotCoordinatorRecent RAM budget exceeded");
+ static_assert(sizeof(BotCoordinatorReady) <= 24, "BotCoordinatorReady RAM budget exceeded");
+ static_assert(sizeof(BotEmergencyForward) <= 480, "BotEmergencyForward RAM budget exceeded");
+-static_assert(sizeof(BotPrefs) <= 320, "BotPrefs RAM budget exceeded");
++static_assert(sizeof(BotPrefs) <= 512, "BotPrefs RAM budget exceeded");
+ static_assert(sizeof(BotStats) <= 64, "BotStats RAM budget exceeded");
+diff --git a/examples/companion_radio/DataStore.cpp b/examples/companion_radio/DataStore.cpp
+index f2163094..8796e9e4 100644
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -219,8 +219,10 @@ bool DataStore::loadBotPrefs(BotPrefs& prefs) {
+   File file = openRead(_fs, "/bot_prefs_v1");
+   bool success = false;
+   if (file) {
+-    success = file.size() == sizeof(data) && file.read(data, sizeof(data)) == sizeof(data) &&
+-              BotPrefsCodec::deserialize(data, sizeof(data), prefs);
++    size_t file_len = file.size();
++    // Accept the current layout and the previous (v7) layout, which is migrated on load.
++    success = (file_len == sizeof(data) || file_len == BOT_PREFS_V7_SERIALIZED_SIZE) &&
++              file.read(data, file_len) == file_len && BotPrefsCodec::deserialize(data, file_len, prefs);
+     file.close();
+   }
+   if (!success) BotPrefsCodec::defaults(prefs);
+diff --git a/examples/companion_radio/FirmwareBot.cpp b/examples/companion_radio/FirmwareBot.cpp
+index d256e61a..d9c69cb0 100644
+--- a/examples/companion_radio/FirmwareBot.cpp
++++ b/examples/companion_radio/FirmwareBot.cpp
+@@ -7,11 +7,14 @@
+ #include <string.h>
+ 
+ #ifndef BOT_LOCAL_TIME_OFFSET_SECONDS
+-#define BOT_LOCAL_TIME_OFFSET_SECONDS -21600
++#define BOT_LOCAL_TIME_OFFSET_SECONDS 0
+ #endif
+ 
+ namespace {
+ 
++// Runtime local-time offset; the companion firmware sets it from the node's tz.offset preference.
++int32_t g_local_time_offset_seconds = BOT_LOCAL_TIME_OFFSET_SECONDS;
++
+ uint64_t fnv1aUpdate(uint64_t hash, uint8_t value) {
+   hash ^= value;
+   hash *= 1099511628211ULL;
+@@ -78,7 +81,7 @@ void formatTimestampHms(uint32_t timestamp, char* output, size_t output_len) {
+     snprintf(output, output_len, "Unknown");
+     return;
+   }
+-  int64_t adjusted = (int64_t)timestamp + (int64_t)BOT_LOCAL_TIME_OFFSET_SECONDS;
++  int64_t adjusted = (int64_t)timestamp + (int64_t)g_local_time_offset_seconds;
+   uint32_t seconds = (uint32_t)((adjusted % 86400LL + 86400LL) % 86400LL);
+   snprintf(output, output_len, "%02lu:%02lu:%02lu", (unsigned long)(seconds / 3600UL),
+            (unsigned long)((seconds / 60UL) % 60UL), (unsigned long)(seconds % 60UL));
+@@ -88,6 +91,14 @@ void formatTimestampHms(uint32_t timestamp, char* output, size_t output_len) {
+ 
+ namespace FirmwareBot {
+ 
++void setLocalTimeOffsetSeconds(int32_t offset_seconds) {
++  g_local_time_offset_seconds = offset_seconds;
++}
++
++int32_t localTimeOffsetSeconds() {
++  return g_local_time_offset_seconds;
++}
++
+ BotWriteResult normalizeText(const char* input, size_t input_len, char* output, size_t output_len, size_t* written) {
+   if (written) *written = 0;
+   if (!output || output_len == 0) return BOT_WRITE_NO_SPACE;
+diff --git a/examples/companion_radio/FirmwareBot.h b/examples/companion_radio/FirmwareBot.h
+index 708432a2..e7767d3b 100644
+--- a/examples/companion_radio/FirmwareBot.h
++++ b/examples/companion_radio/FirmwareBot.h
+@@ -4,6 +4,9 @@
+ 
+ namespace FirmwareBot {
+ 
++void setLocalTimeOffsetSeconds(int32_t offset_seconds);
++int32_t localTimeOffsetSeconds();
++
+ BotWriteResult normalizeText(const char* input, size_t input_len, char* output, size_t output_len, size_t* written);
+ BotWriteResult normalizeChannelText(const char* text, char* sender, size_t sender_len, char* output, size_t output_len,
+                                     size_t* written);
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 4cfb03fa..52648f1e 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -870,74 +870,154 @@ bool MyMesh::saveBotPrefs() {
+   return success;
+ }
+ 
+-static void printBotPrefsSaveResult(const char *success_message, bool saved) {
+-  Serial.println(saved ? success_message : "  Error: bot prefs save failed");
++// Reply helpers for the "bot ..." CLI. Output goes into the caller's reply buffer so the same
++// commands work from the USB/serial CLI, the app's CLI screen and remote admin over the mesh.
++static void botReply(char *reply, size_t reply_len, const char *format, ...) {
++  if (!reply || reply_len == 0) return;
++  va_list args;
++  va_start(args, format);
++  vsnprintf(reply, reply_len, format, args);
++  va_end(args);
+ }
+ 
+-void MyMesh::printBotPrefs() {
+-  Serial.printf("  > bot %s\n", bot_prefs.enabled ? "enabled" : "disabled");
+-  Serial.printf("  > channels bot=%s testing=%s emergency=%s public=%s\n", bot_prefs.bot_channel,
+-                bot_prefs.testing_channel, bot_prefs.emergency_channel, bot_prefs.public_channel);
+-  Serial.printf("  > delay base=%u jitter=%u\n", (unsigned)bot_prefs.normal_delay_ms,
+-                (unsigned)bot_prefs.normal_jitter_ms);
+-  Serial.printf("  > advert local=%lu flood=%lu\n", (unsigned long)bot_prefs.local_advert_interval_ms,
+-                (unsigned long)bot_prefs.flood_advert_interval_ms);
++static void botReplySaved(char *reply, size_t reply_len, const char *message, bool saved) {
++  botReply(reply, reply_len, saved ? "OK - %s" : "Error: bot prefs save failed", message);
+ }
+ 
+-bool MyMesh::handleBotCLI(const char *args) {
+-  if (!args) return false;
++void MyMesh::formatBotReplyChannels(char *output, size_t output_len) {
++  const char *names[BOT_REPLY_CHANNEL_SLOTS];
++  size_t count = 0;
++  names[count++] = bot_prefs.bot_channel;
++  if (bot_prefs.testing_channel[0]) names[count++] = bot_prefs.testing_channel;
++  for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
++    if (bot_prefs.extra_channels[i][0]) names[count++] = bot_prefs.extra_channels[i];
++  }
++  size_t pos = 0;
++  output[0] = 0;
++  for (size_t i = 0; i < count && pos < output_len; i++) {
++    int n = snprintf(&output[pos], output_len - pos, "%s%s", i ? " " : "", names[i]);
++    if (n < 0) break;
++    pos += (size_t)n;
++  }
++}
++
++bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
++  if (!args || !reply || reply_len == 0) return false;
++  reply[0] = 0;
+   botSkipSpaces(&args);
++  char channels[(BOT_MAX_CHANNEL_NAME_LEN + 1) * BOT_REPLY_CHANNEL_SLOTS + 1];
++
+   if (*args == 0) {
+-    printBotPrefs();
++    formatBotReplyChannels(channels, sizeof(channels));
++    botReply(reply, reply_len, "> bot %s | reply %s | emergency %s | public %s | pong: %s",
++             bot_prefs.enabled ? "on" : "off", channels,
++             bot_prefs.emergency_channel[0] ? bot_prefs.emergency_channel : "off", bot_prefs.public_channel,
++             bot_prefs.ping_reply);
++    return true;
++  }
++  if (strcmp(args, "help") == 0) {
++    botReply(reply, reply_len,
++             "bot [on|off|reply|emergency|public|pong|about|delay|advert|known|commands|stats|save]");
+     return true;
+   }
+-  if (strcmp(args, "enable") == 0) {
++  if (strcmp(args, "enable") == 0 || strcmp(args, "on") == 0) {
+     bot_prefs.enabled = true;
+     applyBotPrefs();
+-    printBotPrefsSaveResult("  > bot enabled", saveBotPrefs());
++    botReplySaved(reply, reply_len, "bot on", saveBotPrefs());
+     return true;
+   }
+-  if (strcmp(args, "disable") == 0) {
++  if (strcmp(args, "disable") == 0 || strcmp(args, "off") == 0) {
+     bot_prefs.enabled = false;
+     ResponseCoordinator::clear(bot_coordinator_pending, BOT_COORDINATOR_PENDING_SLOTS);
+     memset(pending_bot_responses, 0, sizeof(pending_bot_responses));
+     memset(pending_bot_traces, 0, sizeof(pending_bot_traces));
+     applyBotPrefs();
+-    printBotPrefsSaveResult("  > bot disabled", saveBotPrefs());
++    botReplySaved(reply, reply_len, "bot off", saveBotPrefs());
++    return true;
++  }
++  if (strcmp(args, "channels") == 0 || strcmp(args, "reply") == 0) {
++    formatBotReplyChannels(channels, sizeof(channels));
++    botReply(reply, reply_len, "> reply %s | emergency %s | public %s", channels,
++             bot_prefs.emergency_channel[0] ? bot_prefs.emergency_channel : "off", bot_prefs.public_channel);
+     return true;
+   }
+-  if (strcmp(args, "channels") == 0) {
+-    Serial.printf("  > %s %s %s %s\n", bot_prefs.bot_channel, bot_prefs.testing_channel,
+-                  bot_prefs.emergency_channel, bot_prefs.public_channel);
++  // bot reply <ch1> [ch2] [ch3] [ch4]  - channels the bot answers commands on
++  if (memcmp(args, "reply ", 6) == 0) {
++    const char *pos = args + 6;
++    char names[BOT_REPLY_CHANNEL_SLOTS][BOT_MAX_CHANNEL_NAME_LEN + 1];
++    const char *name_ptrs[BOT_REPLY_CHANNEL_SLOTS];
++    size_t count = 0;
++    bool ok = true;
++    while (!botNoMoreTokens(pos)) {
++      if (count >= BOT_REPLY_CHANNEL_SLOTS || !botReadToken(&pos, names[count], sizeof(names[count]))) {
++        ok = false;
++        break;
++      }
++      name_ptrs[count] = names[count];
++      count++;
++    }
++    if (ok && count > 0 && BotPrefsCodec::setReplyChannels(bot_prefs, name_ptrs, count)) {
++      formatBotReplyChannels(channels, sizeof(channels));
++      char message[sizeof(channels) + 8];
++      snprintf(message, sizeof(message), "reply %s", channels);
++      botReplySaved(reply, reply_len, message, saveBotPrefs());
++    } else {
++      botReply(reply, reply_len, "Error: usage bot reply <ch1> [ch2] [ch3] [ch4] (max %u, unique, no spaces)",
++               (unsigned)BOT_REPLY_CHANNEL_SLOTS);
++    }
+     return true;
+   }
+-  if (memcmp(args, "channels ", 9) == 0) {
+-    const char *pos = args + 9;
+-    char bot[BOT_MAX_CHANNEL_NAME_LEN + 1];
+-    char testing[BOT_MAX_CHANNEL_NAME_LEN + 1];
+-    char emergency[BOT_MAX_CHANNEL_NAME_LEN + 1];
+-    char public_name[BOT_MAX_CHANNEL_NAME_LEN + 1];
++  // bot emergency <ch|off>, bot public <ch>
++  if (memcmp(args, "emergency ", 10) == 0 || memcmp(args, "public ", 7) == 0) {
++    bool emergency = args[0] == 'e';
++    const char *pos = args + (emergency ? 10 : 7);
++    char name[BOT_MAX_CHANNEL_NAME_LEN + 1];
+     BotPrefs updated = bot_prefs;
+-    if (botReadToken(&pos, bot, sizeof(bot)) && botReadToken(&pos, testing, sizeof(testing)) &&
+-        botReadToken(&pos, emergency, sizeof(emergency)) && botReadToken(&pos, public_name, sizeof(public_name)) &&
+-        botNoMoreTokens(pos) && BotPrefsCodec::channelNameValid(bot, false) &&
+-        BotPrefsCodec::channelNameValid(testing, false) && BotPrefsCodec::channelNameValid(emergency, false) &&
+-        BotPrefsCodec::channelNameValid(public_name, true)) {
+-      botCopyString(updated.bot_channel, sizeof(updated.bot_channel), bot);
+-      botCopyString(updated.testing_channel, sizeof(updated.testing_channel), testing);
+-      botCopyString(updated.emergency_channel, sizeof(updated.emergency_channel), emergency);
+-      botCopyString(updated.public_channel, sizeof(updated.public_channel), public_name);
+-      if (BotPrefsCodec::channelConfigValid(updated)) {
+-        bot_prefs = updated;
+-        printBotPrefsSaveResult("  > bot channels saved", saveBotPrefs());
++    bool ok = botReadToken(&pos, name, sizeof(name)) && botNoMoreTokens(pos);
++    if (ok) {
++      if (emergency) {
++        botCopyString(updated.emergency_channel, sizeof(updated.emergency_channel),
++                      strcmp(name, "off") == 0 ? "" : name);
+       } else {
+-        Serial.println("  Error: duplicate bot channel names");
++        botCopyString(updated.public_channel, sizeof(updated.public_channel), name);
+       }
++      ok = BotPrefsCodec::channelConfigValid(updated);
++    }
++    if (ok) {
++      bot_prefs = updated;
++      botReplySaved(reply, reply_len, emergency ? "emergency channel set" : "public channel set", saveBotPrefs());
++    } else {
++      botReply(reply, reply_len, emergency ? "Error: usage bot emergency <ch|off> (unique name)"
++                                           : "Error: usage bot public <ch> (unique name)");
++    }
++    return true;
++  }
++  // bot pong [text|reset], bot about [text|reset]  - {name} = node name, {user} = @[sender]
++  bool is_pong = strcmp(args, "pong") == 0 || memcmp(args, "pong ", 5) == 0;
++  bool is_about = strcmp(args, "about") == 0 || memcmp(args, "about ", 6) == 0;
++  if (is_pong || is_about) {
++    const char *text = args + (is_pong ? 4 : 5);
++    botSkipSpaces(&text);
++    char *field = is_pong ? bot_prefs.ping_reply : bot_prefs.about_text;
++    if (*text == 0) {
++      botReply(reply, reply_len, "> %s", field);
++      return true;
++    }
++    if (strcmp(text, "reset") == 0) text = "";
++    bool ok = is_pong ? BotPrefsCodec::setPingReply(bot_prefs, text) : BotPrefsCodec::setAboutText(bot_prefs, text);
++    if (ok) {
++      botReplySaved(reply, reply_len, field, saveBotPrefs());
+     } else {
+-      Serial.println("  Error: usage bot channels <bot> <testing> <emergency> <public>");
++      botReply(reply, reply_len, "Error: text too long (max %u)",
++               (unsigned)(is_pong ? BOT_MAX_PING_REPLY_LEN : BOT_MAX_ABOUT_TEXT_LEN));
+     }
+     return true;
+   }
++  if (strcmp(args, "delay") == 0) {
++    botReply(reply, reply_len, "> delay base=%u jitter=%u", (unsigned)bot_prefs.normal_delay_ms,
++             (unsigned)bot_prefs.normal_jitter_ms);
++    return true;
++  }
+   if (memcmp(args, "delay ", 6) == 0) {
+     const char *pos = args + 6;
+     uint32_t base = 0;
+@@ -948,13 +1028,16 @@ bool MyMesh::handleBotCLI(const char *args) {
+           jitter <= BOT_PREFS_MAX_DELAY_MILLIS) {
+         bot_prefs.normal_delay_ms = (uint16_t)base;
+         bot_prefs.normal_jitter_ms = (uint16_t)jitter;
+-        printBotPrefsSaveResult("  > bot delay saved", saveBotPrefs());
+-      } else {
+-        Serial.println("  Error: usage bot delay <base_ms> <jitter_ms>");
++        botReplySaved(reply, reply_len, "delay saved", saveBotPrefs());
++        return true;
+       }
+-    } else {
+-      Serial.println("  Error: usage bot delay <base_ms> <jitter_ms>");
+     }
++    botReply(reply, reply_len, "Error: usage bot delay <base_ms> <jitter_ms>");
++    return true;
++  }
++  if (strcmp(args, "advert") == 0) {
++    botReply(reply, reply_len, "> advert local=%lu flood=%lu", (unsigned long)bot_prefs.local_advert_interval_ms,
++             (unsigned long)bot_prefs.flood_advert_interval_ms);
+     return true;
+   }
+   if (memcmp(args, "advert ", 7) == 0) {
+@@ -968,23 +1051,26 @@ bool MyMesh::handleBotCLI(const char *args) {
+         bot_prefs.local_advert_interval_ms = local;
+         bot_prefs.flood_advert_interval_ms = flood;
+         applyBotPrefs();
+-        printBotPrefsSaveResult("  > bot advert saved", saveBotPrefs());
+-      } else {
+-        Serial.println("  Error: usage bot advert <local_ms> <flood_ms>");
++        botReplySaved(reply, reply_len, "advert saved", saveBotPrefs());
++        return true;
+       }
+-    } else {
+-      Serial.println("  Error: usage bot advert <local_ms> <flood_ms>");
+     }
++    botReply(reply, reply_len, "Error: usage bot advert <local_ms> <flood_ms>");
+     return true;
+   }
+-  if (strcmp(args, "known list") == 0) {
++  if (strcmp(args, "known") == 0 || strcmp(args, "known list") == 0) {
+     char hex[BOT_SENDER_KEY_PREFIX_LEN * 2 + 1];
+-    for (size_t i = 0; i < BOT_KNOWN_BOT_SLOTS; i++) {
++    size_t pos = (size_t)snprintf(reply, reply_len, "> known:");
++    size_t count = 0;
++    for (size_t i = 0; i < BOT_KNOWN_BOT_SLOTS && pos < reply_len; i++) {
+       if (!bot_prefs.known_bots[i].active) continue;
+       BotPrefsCodec::formatKeyPrefixHex(bot_prefs.known_bots[i].key_prefix, hex, sizeof(hex));
+-      Serial.printf("  > %s %s flags=%u\n", hex, bot_prefs.known_bots[i].label,
+-                    (unsigned)bot_prefs.known_bots[i].flags);
++      int n = snprintf(&reply[pos], reply_len - pos, " %s=%s", hex, bot_prefs.known_bots[i].label);
++      if (n < 0) break;
++      pos += (size_t)n;
++      count++;
+     }
++    if (count == 0 && pos < reply_len) snprintf(&reply[pos], reply_len - pos, " none");
+     return true;
+   }
+   if (memcmp(args, "known add ", 10) == 0) {
+@@ -998,12 +1084,12 @@ bool MyMesh::handleBotCLI(const char *args) {
+       if (botNoMoreTokens(pos) && (!have_label || label[0] != 0) && BotPrefsCodec::parseKeyPrefixHex(key_hex, key) &&
+           BotPrefsCodec::addKnownBot(bot_prefs, key, BOT_KNOWN_BOT_FLAG_SUPPRESS_NORMAL, have_label ? label : "bot")) {
+         applyBotPrefs();
+-        printBotPrefsSaveResult("  > known bot saved", saveBotPrefs());
++        botReplySaved(reply, reply_len, "known bot saved", saveBotPrefs());
+       } else {
+-        Serial.println("  Error: known bot table full or invalid key");
++        botReply(reply, reply_len, "Error: known bot table full or invalid key");
+       }
+     } else {
+-      Serial.println("  Error: usage bot known add <hex-prefix> [label]");
++      botReply(reply, reply_len, "Error: usage bot known add <12-hex-prefix> [label]");
+     }
+     return true;
+   }
+@@ -1014,19 +1100,25 @@ bool MyMesh::handleBotCLI(const char *args) {
+     if (botReadToken(&pos, key_hex, sizeof(key_hex)) && botNoMoreTokens(pos) &&
+         BotPrefsCodec::parseKeyPrefixHex(key_hex, key) && BotPrefsCodec::removeKnownBot(bot_prefs, key)) {
+       applyBotPrefs();
+-      printBotPrefsSaveResult("  > known bot removed", saveBotPrefs());
++      botReplySaved(reply, reply_len, "known bot removed", saveBotPrefs());
+     } else {
+-      Serial.println("  Error: known bot not found");
++      botReply(reply, reply_len, "Error: known bot not found");
+     }
+     return true;
+   }
+   if (strcmp(args, "commands") == 0) {
+-    for (size_t i = 0; i < BotCommandRegistry::commandCount(); i++) {
++    size_t pos = (size_t)snprintf(reply, reply_len, "> disabled:");
++    size_t count = 0;
++    for (size_t i = 0; i < BotCommandRegistry::commandCount() && pos < reply_len; i++) {
+       const BotCommandMetadata *command = BotCommandRegistry::commandAt(i);
+       if (!command || command->visibility != BOT_COMMAND_VISIBILITY_DISCOVERABLE) continue;
+-      Serial.printf("  > %s %s\n", command->name,
+-                    BotPrefsCodec::commandEnabled(bot_prefs, command->id) ? "enabled" : "disabled");
++      if (BotPrefsCodec::commandEnabled(bot_prefs, command->id)) continue;
++      int n = snprintf(&reply[pos], reply_len - pos, " %s", command->name);
++      if (n < 0) break;
++      pos += (size_t)n;
++      count++;
+     }
++    if (count == 0 && pos < reply_len) snprintf(&reply[pos], reply_len - pos, " none");
+     return true;
+   }
+   if (memcmp(args, "commands enable ", 16) == 0 || memcmp(args, "commands disable ", 17) == 0) {
+@@ -1035,28 +1127,33 @@ bool MyMesh::handleBotCLI(const char *args) {
+     BotCommandId command_id;
+     if (BotPrefsCodec::commandIdForName(name, &command_id)) {
+       BotPrefsCodec::setCommandEnabled(bot_prefs, command_id, enable);
+-      if (saveBotPrefs()) {
+-        Serial.printf("  > command %s %s\n", BotPrefsCodec::commandName(command_id), enable ? "enabled" : "disabled");
+-      } else {
+-        Serial.println("  Error: bot prefs save failed");
+-      }
++      char message[40];
++      snprintf(message, sizeof(message), "%s %s", BotPrefsCodec::commandName(command_id), enable ? "enabled" : "disabled");
++      botReplySaved(reply, reply_len, message, saveBotPrefs());
+     } else {
+-      Serial.println("  Error: unknown bot command");
++      botReply(reply, reply_len, "Error: unknown bot command");
+     }
+     return true;
+   }
+   if (strcmp(args, "stats") == 0) {
+-    Serial.printf("  > observed=%lu ignored=%lu eligible=%lu sent=%lu failed=%lu suppressed=%lu emergency=%lu/%lu\n",
+-                  (unsigned long)bot_stats.observed_messages, (unsigned long)bot_stats.ignored_messages,
+-                  (unsigned long)bot_stats.eligible_messages, (unsigned long)bot_stats.sent_messages,
+-                  (unsigned long)bot_stats.send_failures, (unsigned long)bot_stats.suppressed_responses,
+-                  (unsigned long)bot_stats.emergency_forwards, (unsigned long)bot_stats.emergency_forward_failures);
+-    Serial.printf("  > prefs load_failures=%lu save_failures=%lu\n", (unsigned long)bot_prefs.prefs_load_failures,
+-                  (unsigned long)bot_prefs.prefs_save_failures);
++    botReply(reply, reply_len, "> seen=%lu ign=%lu ok=%lu sent=%lu fail=%lu supp=%lu emerg=%lu/%lu prefs=%lu/%lu",
++             (unsigned long)bot_stats.observed_messages, (unsigned long)bot_stats.ignored_messages,
++             (unsigned long)bot_stats.eligible_messages, (unsigned long)bot_stats.sent_messages,
++             (unsigned long)bot_stats.send_failures, (unsigned long)bot_stats.suppressed_responses,
++             (unsigned long)bot_stats.emergency_forwards, (unsigned long)bot_stats.emergency_forward_failures,
++             (unsigned long)bot_prefs.prefs_load_failures, (unsigned long)bot_prefs.prefs_save_failures);
+     return true;
+   }
+   if (strcmp(args, "save") == 0) {
+-    Serial.println(saveBotPrefs() ? "  > bot prefs saved" : "  Error: bot prefs save failed");
++    botReplySaved(reply, reply_len, "bot prefs saved", saveBotPrefs());
++    return true;
++  }
++  if (strcmp(args, "defaults") == 0) {
++    bool enabled = bot_prefs.enabled;
++    BotPrefsCodec::defaults(bot_prefs);
++    bot_prefs.enabled = enabled;
++    applyBotPrefs();
++    botReplySaved(reply, reply_len, "bot prefs reset to defaults", saveBotPrefs());
+     return true;
+   }
+   return false;
+@@ -1130,6 +1227,7 @@ void MyMesh::observeBotChannelMessage(uint8_t channel_idx, const char *channel_n
+ 
+ void MyMesh::buildBotCommandContext(BotCommandContext &context, BotCommandId command_id) {
+   memset(&context, 0, sizeof(context));
++  context.prefs = &bot_prefs;
+   StrHelper::strzcpy(context.node_name, _prefs.node_name, sizeof(context.node_name));
+   StrHelper::strzcpy(context.bot_channel, bot_prefs.bot_channel, sizeof(context.bot_channel));
+   StrHelper::strzcpy(context.testing_channel, bot_prefs.testing_channel, sizeof(context.testing_channel));
+@@ -1270,7 +1368,7 @@ BotCommandResult MyMesh::executeBotTimeCommand(const BotMessage &message, char *
+   if (now == 0) {
+     snprintf(time_str, sizeof(time_str), "not set");
+   } else {
+-    int64_t adjusted = (int64_t)now + (int64_t)BOT_LOCAL_TIME_OFFSET_SECONDS;
++    int64_t adjusted = (int64_t)now + (int64_t)FirmwareBot::localTimeOffsetSeconds();
+     uint32_t seconds_of_day = (uint32_t)((adjusted % 86400LL + 86400LL) % 86400LL);
+     snprintf(time_str, sizeof(time_str), "%02lu:%02lu:%02lu", (unsigned long)(seconds_of_day / 3600UL),
+              (unsigned long)((seconds_of_day / 60UL) % 60UL), (unsigned long)(seconds_of_day % 60UL));
+@@ -1794,6 +1892,8 @@ bool MyMesh::observeBotGroupResponse(const BotMessage &message) {
+ }
+ 
+ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *direct_recipient, uint8_t channel_idx) {
++  // follow the node's "set tz.offset <hours>" preference for time/test replies
++  FirmwareBot::setLocalTimeOffsetSeconds((int32_t)(_prefs.tz_offset * 3600.0f));
+   bot_stats.observed_messages++;
+   BotPolicyDecision decision = BotPolicy::decide(message.channel_kind);
+   if (decision == BOT_POLICY_IGNORE) {
+@@ -3695,6 +3795,16 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
+     return true;
+   }
+ 
++  if (memcmp(command, "bot", 3) == 0 && (command[3] == 0 || command[3] == ' ')) {
++#if CMESH_BOT_ENABLED
++    // reply buffers here are at least 160 bytes (companion frame / remote CLI text limits)
++    if (!handleBotCLI(&command[3], reply, 150)) strcpy(reply, "Error: unknown bot command, try: bot help");
++#else
++    strcpy(reply, "Error: bot support is disabled in this build");
++#endif
++    return true;
++  }
++
+   // hook for variant-specific CLI processing
+   if (board.handleCommand(command, sender_timestamp, reply)) {
+     if (_prefs.isDirty()) { savePrefs(); }
+@@ -4022,13 +4132,8 @@ void MyMesh::checkCLIRescueCmd() {
+   if (len > 0 && cli_command[len - 1] == '\r') {  // received complete line
+     cli_command[len - 1] = 0;  // replace newline with C string null terminator
+ 
+-    if (memcmp(cli_command, "bot", 3) == 0 && (cli_command[3] == 0 || cli_command[3] == ' ')) {
+-#if CMESH_BOT_ENABLED
+-      if (!handleBotCLI(&cli_command[3])) Serial.println("  Error: unknown bot command");
+-#else
+-      Serial.println("  Error: bot support is disabled in this build");
+-#endif
+-    } else if ((reply_buf[0] = 0, handleCommand(cli_command, 0, reply_buf))) {
++    reply_buf[0] = 0;
++    if (handleCommand(cli_command, 0, reply_buf)) {
+       // command was handled, print reply output
+       Serial.print("  "); Serial.print(reply_buf); Serial.println();
+     } else if (strcmp(cli_command, "rebuild") == 0) {
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index fba31093..265e95e6 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -220,8 +220,8 @@ private:
+ 
+   void applyBotPrefs();
+   bool saveBotPrefs();
+-  void printBotPrefs();
+-  bool handleBotCLI(const char *args);
++  void formatBotReplyChannels(char *output, size_t output_len);
++  bool handleBotCLI(const char *args, char *reply, size_t reply_len);
+   void observeBotDirectMessage(const ContactInfo &from, uint32_t sender_timestamp, const uint8_t *sender_prefix,
+                                size_t sender_prefix_len, const char *text, const mesh::Packet *packet);
+   void observeBotChannelMessage(uint8_t channel_idx, const char *channel_name, const char *text,
+diff --git a/platformio.ini b/platformio.ini
+index ffbd1f3a..2640a030 100644
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -57,7 +57,6 @@ build_src_filter =
+ [cmesh_bot_production]
+ build_flags =
+   -D CMESH_BOT_ENABLED=1
+-  -D BOT_LOCAL_TIME_OFFSET_SECONDS=-21600
+   -UENABLE_PRIVATE_KEY_IMPORT
+   -UENABLE_PRIVATE_KEY_EXPORT
+   -D ENABLE_PRIVATE_KEY_IMPORT=0
