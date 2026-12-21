@@ -123,6 +123,8 @@ for env in "${REPRESENTATIVE_ENVS[@]}"; do
   else
     failed_envs+=("$env")
     echo "Build failed for ${env}; see ${log_path}" >&2
+    echo "----- last 40 lines of ${env} build log -----" >&2
+    tail -n 40 "$log_path" >&2 || true
   fi
 done
 
