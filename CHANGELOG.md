@@ -6,6 +6,88 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the MeshCore backend from 1.17.1 (`d9296435`) to 1.19.0 (`a2921870`). The Colorado
+  patch queue (cmesh-bot-v0.2.3) is squashed into one patch and ported; companion `NodePrefs`
+  now lives in `src/helpers/CompanionNodePrefs.h` and is namespaced the same way.
+- Upstream 1.19 forwards unsolicited contact responses to the app as a bounded binary push;
+  the packet-safety test now asserts that behaviour instead of dropping them.
+- Bot time replies follow the node's `tz.offset` preference; the build-time
+  `BOT_LOCAL_TIME_OFFSET_SECONDS=-21600` production flag was removed.
+
+### Added
+
+- `bot ...` commands run through the regular companion CLI (`handleCommand`), so they work
+  from the app's CLI screen and remote admin, not only the rescue serial console.
+- `bot reply` (up to four reply channels, names without `#` allowed), `bot emergency <ch|off>`,
+  `bot public`, `bot pong` and `bot about` with `{name}` / `{user}` placeholders, `bot defaults`.
+- `scripts/update-meshcore.sh` to rebase the patch queue onto a new upstream ref.
+- Bot prefs v8; v7 files are migrated on load (new fields take defaults).
+- Ported the skowron0 local build changes as runtime settings with the same defaults: reply
+  channels `#witkowo #test #gniezno #niechanowo #gozdowo #konin #turek` (up to 10 total,
+  `bot reply add/remove`), "Autonomic bot" about text, automatic CET/CEST time (`bot tz`),
+  bare-word prefixless commands (`bot args`), no request-token prefix on replies (`bot tokens`).
+
+## [cmesh-bot-v0.2.3] - 2026-10-12
+
+### Changed
+
+- Updated the MeshCore backend from 1.16.0 (`bbb58cce`) to the stable
+  companion 1.17.1 release (`d9296435`), preserving bot preferences and
+  adapting the patch queue to the new preference storage and USB/routing APIs.
+- Release coverage increased to 153 companion USB/BLE environments.
+- Replaced the upstream float formatter's `ltoa` call with portable integer
+  formatting and pinned the compatible STM32 19.7.1 platform/Arduino 2.12 core.
+  The newer unpinned core 3.0 changes GPIO types used by the pinned RadioLib.
+- Enabled STM32 link-time optimization to retain the full bot command set
+  within the Wio E5 Mini flash budget; separated companion preference types
+  from the common CLI types to avoid conflicting definitions during linking.
+- Enabled compilation and linking with LTO for Station G3 BLE to fit the
+  existing application partition while retaining its features and storage layout.
+- Updated GitHub Actions and pinned PlatformIO 6.2.0; disabled debug logging
+  while retaining the NRF52 framework's required `CFG_DEBUG` definition.
+
+### Fixed
+
+- Scoped bot response coordination to its source channel and isolated direct
+  messages from group response tokens.
+- Validated encrypted packet lengths, returned path bounds, and companion
+  response frame sizes before processing; rejected unsolicited zero-tag responses.
+- Rejected overlapping channel roles that differ only by case.
+- Production flag injection now honors customized MeshCore checkout paths,
+  with effective bot/private-key flags checked for every companion environment.
+- Release builds now fail on missing or empty target artifacts and generate
+  a manifest and SHA-256 checksums before creating the draft release. DFU ZIP
+  requirements follow the configured upload protocol; J-Link targets also
+  include their HEX image for debugger programming.
+- Corrected channel provisioning, response delay, and patch development docs.
+
+### Validation
+
+- Representative CI now covers all four platforms across eight environments,
+  including the flash-constrained Station G3 BLE and Wio E5 Mini targets.
+- Host bot regressions include channel isolation and overlapping channel roles.
+- Native packet regressions use the real Crypto library and production response
+  handler under AddressSanitizer and UndefinedBehaviorSanitizer.
+- Hardware flashing, over-the-air behavior, and bootloader policies require
+  device verification; source/host/build validation does not cover those checks.
+
+## [cmesh-bot-v0.2.2] - 2026-10-12
+
+Unpublished build tag. The full matrix exposed a Station G3 BLE application
+size overflow, fixed with LTO in v0.2.3 while preserving its partition layout.
+
+## [cmesh-bot-v0.2.1] - 2026-10-12
+
+Unpublished build tag. Superseded after correcting the artifact checker's
+DFU ZIP requirement for J-Link targets.
+
+## [cmesh-bot-v0.2.0] - 2026-10-12
+
+Unpublished build tag. The full matrix exposed an upstream STM32 compilation
+error; no release artifacts were published. Its changes are included in v0.2.3.
+
 ## [cmesh-bot-v0.1.0] - 2026-07-10
 
 First tagged release.
