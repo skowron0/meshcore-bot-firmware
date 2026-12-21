@@ -12,17 +12,20 @@ Content-Transfer-Encoding: 8bit
 - greetings go through the normal response coordinator (delays, duplicate
   suppression); senders named *bot* and bot-looking replies are skipped
 - bot greet [on|off|reset|<text>]; prefs v8 gains greet_enabled/greet_text
+- BOT_GREETING=0 on Wio E5 boards, which have no spare flash
 ---
  examples/companion_radio/BotCommands.cpp |  4 ++
  examples/companion_radio/BotCommands.h   |  3 +
- examples/companion_radio/BotGreeter.cpp  | 82 ++++++++++++++++++++++++
+ examples/companion_radio/BotGreeter.cpp  | 82 +++++++++++++++++++++++
  examples/companion_radio/BotGreeter.h    | 27 ++++++++
  examples/companion_radio/BotPrefs.cpp    | 14 ++++
  examples/companion_radio/BotPrefs.h      |  1 +
- examples/companion_radio/BotTypes.h      | 14 +++-
- examples/companion_radio/MyMesh.cpp      | 77 ++++++++++++++++++----
+ examples/companion_radio/BotTypes.h      | 17 ++++-
+ examples/companion_radio/MyMesh.cpp      | 85 ++++++++++++++++++++----
  examples/companion_radio/MyMesh.h        |  4 ++
- 9 files changed, 212 insertions(+), 14 deletions(-)
+ variants/wio-e5-dev/platformio.ini       |  1 +
+ variants/wio-e5-mini/platformio.ini      |  1 +
+ 11 files changed, 225 insertions(+), 14 deletions(-)
  create mode 100644 examples/companion_radio/BotGreeter.cpp
  create mode 100644 examples/companion_radio/BotGreeter.h
 
@@ -242,16 +245,19 @@ index 7fc07536..148495ad 100644
  uint32_t commandMaskFor(BotCommandId command_id);
  bool commandEnabled(const BotPrefs& prefs, BotCommandId command_id);
 diff --git a/examples/companion_radio/BotTypes.h b/examples/companion_radio/BotTypes.h
-index 8b5bcbfd..c62156b5 100644
+index 8b5bcbfd..83b8cda1 100644
 --- a/examples/companion_radio/BotTypes.h
 +++ b/examples/companion_radio/BotTypes.h
-@@ -59,9 +59,12 @@
+@@ -59,9 +59,15 @@
  #define BOT_TIME_MODE_NODE_TZ 0    // use the node's "set tz.offset" value
  #define BOT_TIME_MODE_EU_CENTRAL 1 // CET/CEST with automatic EU daylight saving (Poland)
  #define BOT_DEFAULT_TIME_MODE BOT_TIME_MODE_EU_CENTRAL
 +#define BOT_MAX_GREET_TEXT_LEN 63
 +#define BOT_DEFAULT_GREET_TEXT "Cześć {user}, miłego dnia!"
 +#define BOT_GREET_SLOTS 48
++#ifndef BOT_GREETING
++#define BOT_GREETING 1  // 0 on boards without spare flash (Wio E5)
++#endif
  #define BOT_PREFS_SERIALIZED_SIZE                                                                         \
    (BOT_PREFS_V7_SERIALIZED_SIZE + BOT_EXTRA_REPLY_CHANNEL_SLOTS * (BOT_MAX_CHANNEL_NAME_LEN + 1) + \
 -   (BOT_MAX_PING_REPLY_LEN + 1) + (BOT_MAX_ABOUT_TEXT_LEN + 1) + 3)
@@ -259,7 +265,7 @@ index 8b5bcbfd..c62156b5 100644
  #define BOT_HOP_STEP_MILLIS_DEFAULT 2000U
  #define BOT_HOP_STEP_MILLIS_MAX 30000U
  #define BOT_HOP_GROW_MILLIS 400UL
-@@ -342,6 +345,11 @@ struct BotEmergencyForward {
+@@ -342,6 +348,11 @@ struct BotEmergencyForward {
    size_t part_lens[BOT_EMERGENCY_MAX_PARTS];
  };
  
@@ -271,7 +277,7 @@ index 8b5bcbfd..c62156b5 100644
  struct BotPrefs {
    bool enabled;
    uint16_t normal_delay_ms;
-@@ -363,6 +371,8 @@ struct BotPrefs {
+@@ -363,6 +374,8 @@ struct BotPrefs {
    uint8_t time_mode;            // BOT_TIME_MODE_*
    bool prefixless_args;         // allow "roll 20" without '!' on channels; false = bare command words only
    bool response_tokens;         // prefix group replies with "[abcd] " request tokens for inter-bot suppression
@@ -280,7 +286,7 @@ index 8b5bcbfd..c62156b5 100644
    BotKnownBotEntry known_bots[BOT_KNOWN_BOT_SLOTS];
    uint32_t prefs_load_failures;
    uint32_t prefs_save_failures;
-@@ -397,5 +407,5 @@ static_assert(sizeof(BotCoordinatorPending) <= 32, "BotCoordinatorPending RAM bu
+@@ -397,5 +410,5 @@ static_assert(sizeof(BotCoordinatorPending) <= 32, "BotCoordinatorPending RAM bu
  static_assert(sizeof(BotCoordinatorRecent) <= 24, "BotCoordinatorRecent RAM budget exceeded");
  static_assert(sizeof(BotCoordinatorReady) <= 24, "BotCoordinatorReady RAM budget exceeded");
  static_assert(sizeof(BotEmergencyForward) <= 480, "BotEmergencyForward RAM budget exceeded");
@@ -288,7 +294,7 @@ index 8b5bcbfd..c62156b5 100644
 +static_assert(sizeof(BotPrefs) <= 760, "BotPrefs RAM budget exceeded");
  static_assert(sizeof(BotStats) <= 64, "BotStats RAM budget exceeded");
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 37301830..e4872239 100644
+index 37301830..b6b6526f 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
 @@ -15,6 +15,7 @@
@@ -308,12 +314,16 @@ index 37301830..e4872239 100644
      return true;
    }
    if (strcmp(args, "enable") == 0 || strcmp(args, "on") == 0) {
-@@ -1047,6 +1048,27 @@ bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
+@@ -1047,6 +1048,31 @@ bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
      return true;
    }
    // bot pong [text|reset], bot about [text|reset]  - {name} = node name, {user} = @[sender]
 +  // bot greet [on|off|reset|<text>]
 +  if (memcmp(args, "greet", 5) == 0 && (args[5] == 0 || args[5] == ' ')) {
++#if !BOT_GREETING
++    botReply(reply, reply_len, "Error: not in this build");
++    return true;
++#endif
 +    const char *text = args + 5;
 +    botSkipSpaces(&text);
 +    if (*text == 0) {
@@ -336,7 +346,7 @@ index 37301830..e4872239 100644
    bool is_pong = strcmp(args, "pong") == 0 || memcmp(args, "pong ", 5) == 0;
    bool is_about = strcmp(args, "about") == 0 || memcmp(args, "about ", 6) == 0;
    if (is_pong || is_about) {
-@@ -1973,9 +1995,29 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+@@ -1973,9 +1999,33 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
    sendQueuedBotResponses();
  
    BotCommand command;
@@ -345,16 +355,20 @@ index 37301830..e4872239 100644
 -    if (message.text_len > 0 && (message.text[0] == '!' || message.text[0] == '/')) bot_stats.parse_errors++;
 +  bool is_command = FirmwareBot::parseCommand(message.text, message.text_len, &command,
 +                                              BotPolicy::isPrefixlessCommandAllowed(message.channel_kind));
++#if BOT_GREETING
 +  // First message of the day from this sender on this channel: greet (commands get their normal reply instead).
 +  bool first_today = !direct_recipient && message.sender_name[0] &&
 +                     BotGreeter::firstVisitToday(bot_greetings, BOT_GREET_SLOTS,
 +                                                 BotGreeter::keyFor(message.channel_name, message.sender_name),
 +                                                 BotGreeter::localDay(getRTCClock()->getCurrentTime(),
 +                                                                      FirmwareBot::localTimeOffsetSeconds()));
++#else
++  const bool first_today = false;
++#endif
 +  if (!is_command) {
 +    if (message.text_len > 0 && (message.text[0] == '!' || message.text[0] == '/')) {
 +      bot_stats.parse_errors++;
-+    } else if (first_today && bot_prefs.greet_enabled &&
++    } else if (BOT_GREETING && first_today && bot_prefs.greet_enabled &&
 +               !BotGreeter::looksLikeBot(message.sender_name, message.text, message.text_len)) {
 +      BotCommandContext context;
 +      buildBotCommandContext(context, BOT_COMMAND_HELLO);
@@ -369,7 +383,7 @@ index 37301830..e4872239 100644
      return;
    }
    if ((command.id != BOT_COMMAND_UNKNOWN && command.id != BOT_COMMAND_UNSUPPORTED &&
-@@ -2049,29 +2091,35 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+@@ -2049,29 +2099,35 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
      return;
    }
  
@@ -410,7 +424,7 @@ index 37301830..e4872239 100644
                                                                          response_fingerprint, _ms->getMillis(),
                                                                          jitter_seed, bot_identity_seed,
                                                                          queue_depth, bot_prefs.normal_delay_ms,
-@@ -2079,17 +2127,21 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+@@ -2079,17 +2135,21 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
                                                                          &fingerprint, &due_at_millis);
    if (schedule == BOT_COORDINATOR_NO_SPACE || schedule == BOT_COORDINATOR_NOT_NORMAL) {
      bot_stats.send_failures++;
@@ -435,7 +449,7 @@ index 37301830..e4872239 100644
  }
  
  void MyMesh::sendQueuedBotResponses() {
-@@ -2650,6 +2702,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
+@@ -2650,6 +2710,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
    ResponseCoordinator::clear(bot_coordinator_pending, BOT_COORDINATOR_PENDING_SLOTS);
    ResponseCoordinator::clearRecent(bot_coordinator_recent, BOT_COORDINATOR_RECENT_SLOTS);
    KnownBotRegistry::clear(known_bot_entries, BOT_KNOWN_BOT_SLOTS);
@@ -465,3 +479,27 @@ index 83506364..d084921e 100644
    BotNeighbor bot_neighbors[BOT_NEIGHBOR_SLOTS];
    unsigned long next_bot_local_advert;
    unsigned long next_bot_flood_advert;
+diff --git a/variants/wio-e5-dev/platformio.ini b/variants/wio-e5-dev/platformio.ini
+index 82b3781e..cc6cacb3 100644
+--- a/variants/wio-e5-dev/platformio.ini
++++ b/variants/wio-e5-dev/platformio.ini
+@@ -43,6 +43,7 @@ build_src_filter = ${lora_e5.build_src_filter}
+ [env:wio-e5_companion_radio_usb]
+ extends = lora_e5
+ build_flags = ${lora_e5.build_flags}
++  -D BOT_GREETING=0  ; no spare flash for the daily greeting
+   -D LORA_TX_POWER=22
+   -D MAX_CONTACTS=100
+   -D MAX_GROUP_CHANNELS=8
+diff --git a/variants/wio-e5-mini/platformio.ini b/variants/wio-e5-mini/platformio.ini
+index 8149b8e0..256cd6d8 100644
+--- a/variants/wio-e5-mini/platformio.ini
++++ b/variants/wio-e5-mini/platformio.ini
+@@ -39,6 +39,7 @@ build_src_filter = ${lora_e5_mini.build_src_filter}
+ [env:wio-e5-mini_companion_radio_usb]
+ extends = lora_e5_mini
+ build_flags = ${lora_e5_mini.build_flags}
++  -D BOT_GREETING=0  ; no spare flash for the daily greeting
+   -I src/helpers/ui/companion-orig
+   -D LORA_TX_POWER=22
+   -D MAX_CONTACTS=100

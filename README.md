@@ -65,7 +65,8 @@ A sender's first message of the day that is not a command gets the `bot greet` t
 set, nobody is greeted. The memory is RAM-only, so after a reboot someone may be greeted a second
 time that day. Messages that look like bot replies (`@[...]`, `[abcd]`, `# `) and senders with
 "bot" in their name are skipped, so bots don't greet each other. If several bots share a channel,
-give them the same greeting text so the coordinator sends only one.
+give them the same greeting text so the coordinator sends only one. The greeting is compiled out
+on Wio E5 boards (`BOT_GREETING=0`), which have no flash to spare.
 
 ### Updating the MeshCore base
 
