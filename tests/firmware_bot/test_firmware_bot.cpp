@@ -657,7 +657,7 @@ static void test_command_outputs() {
 
   result = run_command("!about", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
-  assert(strstr(out, "MeshCore firmware bot") != NULL);
+  assert(strstr(out, "Autonomic bot") != NULL);
 
   result = run_command("!help", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_OK);
@@ -1065,7 +1065,7 @@ static void test_command_truncation() {
   char out[12];
   BotCommandResult result = run_command("!about", out, sizeof(out));
   assert(result.code == BOT_COMMAND_RESULT_TRUNCATED);
-  assert(strcmp(out, "MeshCore fi") == 0);
+  assert(strcmp(out, "Autonomic b") == 0);
   assert(result.text_len == strlen(out));
 
   result = run_command("!ping", NULL, 0);
@@ -1879,8 +1879,20 @@ static void test_configurable_reply_channels() {
   assert(!BotPrefsCodec::setReplyChannels(prefs, dup, 2));
   const char* clash[] = {"#emergency"};
   assert(!BotPrefsCodec::setReplyChannels(prefs, clash, 1));
-  const char* too_many[] = {"#a", "#b", "#c", "#d", "#e"};
-  assert(!BotPrefsCodec::setReplyChannels(prefs, too_many, 5));
+  const char* too_many[] = {"#a", "#b", "#c", "#d", "#e", "#f", "#g", "#h", "#i", "#j", "#k"};
+  assert(BOT_REPLY_CHANNEL_SLOTS == 10);
+  assert(!BotPrefsCodec::setReplyChannels(prefs, too_many, 11));
+  assert(BotPrefsCodec::setReplyChannels(prefs, too_many, 10));
+  assert(!BotPrefsCodec::addReplyChannel(prefs, "#z"));  // full
+  assert(BotPrefsCodec::removeReplyChannel(prefs, "#a"));
+  assert(strcmp(prefs.bot_channel, "#b") == 0);
+  assert(BotPrefsCodec::addReplyChannel(prefs, "z"));
+  assert(BotPrefsCodec::isReplyChannel(prefs, "#Z"));
+  assert(!BotPrefsCodec::addReplyChannel(prefs, "#Z"));  // duplicate
+  assert(!BotPrefsCodec::removeReplyChannel(prefs, "#nope"));
+  const char* one_more[] = {"#pl-bot"};
+  assert(BotPrefsCodec::setReplyChannels(prefs, one_more, 1));
+  assert(!BotPrefsCodec::removeReplyChannel(prefs, "#pl-bot"));  // keep at least one
   assert(strcmp(prefs.bot_channel, "#pl-bot") == 0);
 
   // emergency forwarding can be switched off
@@ -1956,13 +1968,56 @@ static void test_bot_prefs_v8_round_trip_and_v7_migration() {
   assert(BotPrefsCodec::deserialize(v7, sizeof(v7), migrated));
   assert(strcmp(migrated.bot_channel, "#a") == 0);
   assert(strcmp(migrated.testing_channel, "#b") == 0);
-  assert(migrated.extra_channels[0][0] == 0);
+  assert(strcmp(migrated.extra_channels[0], "#witkowo") == 0);  // fork defaults fill new fields
+  assert(!migrated.prefixless_args && !migrated.response_tokens);
   assert(strcmp(migrated.ping_reply, BOT_DEFAULT_PING_REPLY) == 0);
   assert(strcmp(migrated.about_text, BOT_DEFAULT_ABOUT_TEXT) == 0);
 
   // a v8 header with the v7 length is rejected
   v7[4] = BOT_PREFS_VERSION;
   assert(!BotPrefsCodec::deserialize(v7, sizeof(v7), migrated));
+}
+
+static void test_fork_defaults() {
+  BotPrefs prefs;
+  BotPrefsCodec::defaults(prefs);
+  const char* expected[] = {"#bot", "#testing", "#witkowo", "#test", "#gniezno", "#niechanowo", "#gozdowo", "#konin", "#turek"};
+  for (const char* name : expected) {
+    assert(BotPrefsCodec::isReplyChannel(prefs, name));
+    assert(BotPolicy::isNormalAllowed(BotPolicy::classifyChannel(name, strlen(name), false, prefs)));
+  }
+  assert(!BotPrefsCodec::isReplyChannel(prefs, "#poznan"));
+  assert(prefs.time_mode == BOT_TIME_MODE_EU_CENTRAL);
+  assert(!prefs.prefixless_args && !prefs.response_tokens);
+  assert(BotPrefsCodec::channelConfigValid(prefs));
+}
+
+static void test_eu_central_time() {
+  // 2026: CEST from 2026-03-29 01:00 UTC to 2026-10-25 01:00 UTC
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1774746000UL - 1) == 3600);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1774746000UL) == 7200);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1792890000UL - 1) == 7200);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1792890000UL) == 3600);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1766347200UL) == 3600);  // 2025-12-21
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1720000000UL) == 7200);  // 2024-07-03
+  // 2024: last Sunday of March = 31st, of October = 27th
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1711846800UL) == 7200);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1711846800UL - 1) == 3600);
+  assert(FirmwareBot::euCentralUtcOffsetSeconds(1729990800UL) == 3600);
+}
+
+static void test_strict_prefixless_commands() {
+  BotCommand command;
+  FirmwareBot::setPrefixlessArgsAllowed(false);
+  assert(FirmwareBot::parseCommand("ping", 4, &command, true));
+  assert(FirmwareBot::parseCommand("  ping  ", 8, &command, true));
+  assert(!FirmwareBot::parseCommand("ping me", 7, &command, true));
+  assert(!FirmwareBot::parseCommand("test, anyone?", 13, &command, true));
+  assert(!FirmwareBot::parseCommand("roll 20", 7, &command, true));
+  assert(FirmwareBot::parseCommand("!roll 20", 8, &command, true));  // explicit prefix keeps arguments
+  assert(strcmp(command.args, "20") == 0);
+  FirmwareBot::setPrefixlessArgsAllowed(true);
+  assert(FirmwareBot::parseCommand("roll 20", 7, &command, true));
 }
 
 int main() {
@@ -1976,6 +2031,9 @@ int main() {
   test_bot_prefs_known_bot_helpers();
   test_prefs_aware_channel_policy();
   test_configurable_reply_channels();
+  test_fork_defaults();
+  test_eu_central_time();
+  test_strict_prefixless_commands();
   test_reply_templates();
   test_bot_prefs_v8_round_trip_and_v7_migration();
   test_normalize_text();

@@ -25,30 +25,33 @@ w pamięci flash i przetrwają restart oraz aktualizację firmware.
 
 | Komenda | Co robi |
 |---|---|
-| `bot` | Podsumowanie: włączony?, kanały, tekst ponga |
+| `bot` | Podsumowanie: włączony?, strefa czasu, tryby, kanał alarmowy, tekst ponga |
 | `bot on` / `bot off` | Włącza/wyłącza bota (przekazywanie emergency działa dalej, jeśli ustawione) |
-| `bot reply <k1> [k2] [k3] [k4]` | Kanały, na których bot odpowiada (maks. 4). Nazwy bez spacji, `#` opcjonalny |
+| `bot reply` | Lista kanałów, na których bot odpowiada |
+| `bot reply add <kanał>` / `bot reply remove <kanał>` | Dodaje/usuwa jeden kanał (maks. 10) |
+| `bot reply <k1> [k2] ...` | Podmienia całą listę. Nazwy bez spacji, `#` opcjonalny |
 | `bot emergency <kanał\|off>` | Kanał alarmowy przekazywany na kanał publiczny, `off` wyłącza |
 | `bot public <kanał>` | Kanał publiczny (cel przekazywania emergency) |
-| `bot pong <tekst>` | Odpowiedź na `ping`, np. `bot pong Pong z Witkowa {user}` |
+| `bot pong <tekst>` | Odpowiedź na `ping`, np. `bot pong Pong z Turku!` |
 | `bot about <tekst>` | Odpowiedź na `about` |
 | `bot pong reset` / `bot about reset` | Przywraca tekst domyślny |
+| `bot tz auto\|node` | `auto`: czas polski z automatycznym przejściem zima/lato (domyślnie); `node`: z `set tz.offset` |
+| `bot args on\|off` | `off` (domyślnie): bez `!` reaguje tylko na samo słowo (`ping`), nie na `ping mnie`; z `!` argumenty działają zawsze (`!roll 20`) |
+| `bot tokens on\|off` | `on` dokleja `[1a2b]` na początku odpowiedzi (lepsze tłumienie duplikatów między botami); domyślnie `off` |
 | `bot commands [enable\|disable <nazwa>]` | Lista wyłączonych komend / włączanie i wyłączanie |
 | `bot known [add <hex12> [etykieta]\|remove <hex12>]` | Lista „znanych botów” do koordynacji odpowiedzi |
 | `bot delay <base_ms> <jitter_ms>`, `bot advert <local_ms> <flood_ms>` | Opóźnienia odpowiedzi i interwały advertów |
 | `bot stats`, `bot defaults`, `bot help` | Statystyki, reset ustawień bota, pomoc |
 
 W tekstach `{name}` wstawia nazwę węzła, a `{user}` wzmiankę `@[nadawca]`.
-Godzinę w `time`/`test` bot bierze z ustawienia węzła `set tz.offset <godziny>` (zimą `1`, latem `2`).
 
-Przykład dla dwóch węzłów z tym samym plikiem firmware:
+Domyślnie (bez żadnej konfiguracji) bot odpowiada na `#bot #testing #witkowo #test #gniezno
+#niechanowo #gozdowo #konin #turek`, `about` zwraca „Autonomic bot: …”, a czas liczy w polskiej
+strefie. Na każdym węźle wystarczy ustawić to, co się różni:
 
 ```
-set name Bot Witkowo            set name Bot Turek
-bot reply #bot #witkowo         bot reply #bot #turek
-bot pong Pong z Witkowa {user}  bot pong Pong z Turku {user}
-bot emergency off               bot emergency off
-set tz.offset 1                 set tz.offset 1
+bot pong Pong z Witkowa!        (na drugim: bot pong Pong z Turku!)
+bot emergency off               (jeśli nie chcesz przekazywania #emergency -> Public)
 ```
 
 Bot reaguje tylko na kanały, które ma dodane w aplikacji (klucze kanałów nadal dodaje się w aplikacji).

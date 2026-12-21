@@ -24,6 +24,10 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
   `bot public`, `bot pong` and `bot about` with `{name}` / `{user}` placeholders, `bot defaults`.
 - `scripts/update-meshcore.sh` to rebase the patch queue onto a new upstream ref.
 - Bot prefs v8; v7 files are migrated on load (new fields take defaults).
+- Ported the skowron0 local build changes as runtime settings with the same defaults: reply
+  channels `#witkowo #test #gniezno #niechanowo #gozdowo #konin #turek` (up to 10 total,
+  `bot reply add/remove`), "Autonomic bot" about text, automatic CET/CEST time (`bot tz`),
+  bare-word prefixless commands (`bot args`), no request-token prefix on replies (`bot tokens`).
 
 ## [cmesh-bot-v0.2.3] - 2026-10-12
 
