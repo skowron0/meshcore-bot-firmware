@@ -35,6 +35,7 @@ w pamięci flash i przetrwają restart oraz aktualizację firmware.
 | `bot pong <tekst>` | Odpowiedź na `ping`, np. `bot pong Pong z Turku!` |
 | `bot about <tekst>` | Odpowiedź na `about` |
 | `bot pong reset` / `bot about reset` | Przywraca tekst domyślny |
+| `bot greet [on\|off\|reset\|<tekst>]` | Powitanie przy pierwszej wiadomości danej osoby danego dnia na danym kanale (domyślnie włączone: „Cześć {user}, miłego dnia!”) |
 | `bot tz auto\|node` | `auto`: czas polski z automatycznym przejściem zima/lato (domyślnie); `node`: z `set tz.offset` |
 | `bot args on\|off` | `off` (domyślnie): bez `!` reaguje tylko na samo słowo (`ping`), nie na `ping mnie`; z `!` argumenty działają zawsze (`!roll 20`) |
 | `bot tokens on\|off` | `on` dokleja `[1a2b]` na początku odpowiedzi (lepsze tłumienie duplikatów między botami); domyślnie `off` |
@@ -44,6 +45,14 @@ w pamięci flash i przetrwają restart oraz aktualizację firmware.
 | `bot stats`, `bot defaults`, `bot help` | Statystyki, reset ustawień bota, pomoc |
 
 W tekstach `{name}` wstawia nazwę węzła, a `{user}` wzmiankę `@[nadawca]`.
+
+**Powitania:** bot pamięta, kto już się dziś odezwał na którym kanale (tylko kanały z listy `bot reply`,
+nie DM-y). Pierwsza wiadomość dnia, która nie jest komendą, dostaje powitanie. Doba liczy się według
+czasu bota (`bot tz`), a gdy zegar nie jest ustawiony, bot nikogo nie wita. Pamięć jest tylko w RAM, więc po
+restarcie ktoś może dostać drugie powitanie tego samego dnia. Pomijane są wiadomości wyglądające na
+odpowiedzi botów (`@[...]`, `[abcd]`) i nadawcy z „bot” w nazwie, żeby boty nie witały się nawzajem.
+Jeśli kilka botów jest na tym samym kanale, ustaw im ten sam tekst powitania: wtedy koordynator
+wyśle tylko jedno.
 
 Domyślnie (bez żadnej konfiguracji) bot odpowiada na `#bot #testing #witkowo #test #gniezno
 #niechanowo #gozdowo #konin #turek`, `about` zwraca „Autonomic bot: …”, a czas liczy w polskiej

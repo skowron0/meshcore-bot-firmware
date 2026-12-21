@@ -21,6 +21,8 @@ bot_sources=(
   "${MESHCORE_DIR}/examples/companion_radio/KnownBotRegistry.cpp"
   "${MESHCORE_DIR}/examples/companion_radio/ResponseCoordinator.h"
   "${MESHCORE_DIR}/examples/companion_radio/ResponseCoordinator.cpp"
+  "${MESHCORE_DIR}/examples/companion_radio/BotGreeter.h"
+  "${MESHCORE_DIR}/examples/companion_radio/BotGreeter.cpp"
 )
 
 missing=0

@@ -6,6 +6,11 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
 
 ## [Unreleased]
 
+### Added
+
+- Daily greeting: the first non-command message of the day from a sender on a reply channel gets
+  `bot greet` text (default "Cześć {user}, miłego dnia!"); `bot greet on|off|reset|<text>`.
+
 ### Changed
 
 - Updated the MeshCore backend from 1.17.1 (`d9296435`) to 1.19.0 (`a2921870`). The Colorado

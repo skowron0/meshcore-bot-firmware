@@ -29,6 +29,7 @@ def main():
         str(SRC_DIR / "EmergencyForwarder.cpp"),
         str(SRC_DIR / "KnownBotRegistry.cpp"),
         str(SRC_DIR / "ResponseCoordinator.cpp"),
+        str(SRC_DIR / "BotGreeter.cpp"),
         "-o",
         str(binary),
     ]
