@@ -4,82 +4,81 @@
 [![Latest Release](https://img.shields.io/github/v/release/skowron0/meshcore-bot-firmware?include_prereleases&sort=semver)](https://github.com/skowron0/meshcore-bot-firmware/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Companion-radio firmware for the Colorado Mesh community, built on top of
-[MeshCore](https://github.com/meshcore-dev/MeshCore). It adds an in-firmware
-"firmware bot" that responds to chat commands like `ping`, `trace`, `path`,
-`status`, `neighbors`, `sig`, and `magic8`, with multi-bot response
-coordination so nearby Colorado bots don't all reply at once.
+Companion-radio firmware built on top of
+[MeshCore](https://github.com/meshcore-dev/MeshCore) **1.19.0**. It is a fork of
+[Colorado-Mesh/meshcore-bot-firmware](https://github.com/Colorado-Mesh/meshcore-bot-firmware)
+(cmesh-bot-v0.2.3) and adds an in-firmware "firmware bot" that responds to chat commands like
+`ping`, `trace`, `path`, `status`, `neighbors`, `sig`, and `magic8`, with multi-bot response
+coordination so nearby bots don't all reply at once.
 
-The bot runs entirely on-device: no internet, no companion-app bridge, no
-cloud. Useful as a low-friction probe / utility node on the Colorado mesh.
+The bot runs entirely on-device: no internet, no companion-app bridge, no cloud. One firmware
+image serves every node: reply channels and response texts are set at runtime from the CLI, so
+nothing needs to be recompiled per node.
 
-> **Fork `skowron0`** — baza MeshCore **1.19.0**, bot z [Colorado-Mesh/meshcore-bot-firmware](https://github.com/Colorado-Mesh/meshcore-bot-firmware)
-> (cmesh-bot-v0.2.3). Jeden firmware dla wszystkich węzłów: kanały i teksty odpowiedzi ustawia się z CLI,
-> bez rekompilacji.
+## Configuring the bot
 
-## Konfiguracja bota (PL)
+`bot ...` commands work from any node CLI: the CLI screen in the MeshCore app, remote admin
+(for contacts allowed to use the CLI), and the serial console. Settings are saved to flash
+immediately and survive reboots and firmware updates.
 
-Komendy `bot ...` działają z każdego CLI węzła: ekran CLI w aplikacji MeshCore, zdalne zarządzanie
-(dla kontaktów z uprawnieniem do CLI) oraz konsola szeregowa. Ustawienia zapisują się od razu
-w pamięci flash i przetrwają restart oraz aktualizację firmware.
-
-| Komenda | Co robi |
+| Command | What it does |
 |---|---|
-| `bot` | Podsumowanie: włączony?, strefa czasu, tryby, kanał alarmowy, tekst ponga |
-| `bot on` / `bot off` | Włącza/wyłącza bota (przekazywanie emergency działa dalej, jeśli ustawione) |
-| `bot reply` | Lista kanałów, na których bot odpowiada |
-| `bot reply add <kanał>` / `bot reply remove <kanał>` | Dodaje/usuwa jeden kanał (maks. 10) |
-| `bot reply <k1> [k2] ...` | Podmienia całą listę. Nazwy bez spacji, `#` opcjonalny |
-| `bot emergency <kanał\|off>` | Kanał alarmowy przekazywany na kanał publiczny, `off` wyłącza |
-| `bot public <kanał>` | Kanał publiczny (cel przekazywania emergency) |
-| `bot pong <tekst>` | Odpowiedź na `ping`, np. `bot pong Pong z Turku!` |
-| `bot about <tekst>` | Odpowiedź na `about` |
-| `bot pong reset` / `bot about reset` | Przywraca tekst domyślny |
-| `bot greet [on\|off\|reset\|<tekst>]` | Powitanie przy pierwszej wiadomości danej osoby danego dnia na danym kanale (domyślnie włączone: „Cześć {user}, miłego dnia!”) |
-| `bot tz auto\|node` | `auto`: czas polski z automatycznym przejściem zima/lato (domyślnie); `node`: z `set tz.offset` |
-| `bot args on\|off` | `off` (domyślnie): bez `!` reaguje tylko na samo słowo (`ping`), nie na `ping mnie`; z `!` argumenty działają zawsze (`!roll 20`) |
-| `bot tokens on\|off` | `on` dokleja `[1a2b]` na początku odpowiedzi (lepsze tłumienie duplikatów między botami); domyślnie `off` |
-| `bot commands [enable\|disable <nazwa>]` | Lista wyłączonych komend / włączanie i wyłączanie |
-| `bot known [add <hex12> [etykieta]\|remove <hex12>]` | Lista „znanych botów” do koordynacji odpowiedzi |
-| `bot delay <base_ms> <jitter_ms>`, `bot advert <local_ms> <flood_ms>` | Opóźnienia odpowiedzi i interwały advertów |
-| `bot stats`, `bot defaults`, `bot help` | Statystyki, reset ustawień bota, pomoc |
+| `bot` | Summary: enabled, time zone mode, flags, emergency channel, ping reply |
+| `bot on` / `bot off` | Enable/disable the bot (emergency forwarding keeps working if configured) |
+| `bot reply` | List the channels the bot answers on |
+| `bot reply add <ch>` / `bot reply remove <ch>` | Add/remove one channel (10 max) |
+| `bot reply <ch1> [ch2] ...` | Replace the whole list. Names without spaces, leading `#` optional |
+| `bot emergency <ch\|off>` | Emergency channel forwarded to the public channel; `off` disables forwarding |
+| `bot public <ch>` | Public channel (target of emergency forwards) |
+| `bot pong <text>` | Reply to `ping`, e.g. `bot pong Pong from Turek!` |
+| `bot about <text>` | Reply to `about` |
+| `bot pong reset` / `bot about reset` | Restore the default text |
+| `bot greet [on\|off\|reset\|<text>]` | Greeting for a sender's first message of the day on a channel (on by default) |
+| `bot tz auto\|node` | `auto`: Central European time with automatic DST (default); `node`: the node's `set tz.offset` |
+| `bot args on\|off` | `off` (default): without `!` only a bare command word triggers the bot (`ping`, not `ping me`); with `!` arguments always work (`!roll 20`) |
+| `bot tokens on\|off` | `on` prefixes replies with `[1a2b]` request tokens (better duplicate suppression between bots); `off` by default |
+| `bot commands [enable\|disable <name>]` | List disabled commands / enable or disable one |
+| `bot known [add <hex12> [label]\|remove <hex12>]` | "Known bots" list used for response coordination |
+| `bot delay <base_ms> <jitter_ms>`, `bot advert <local_ms> <flood_ms>` | Response delays and advert intervals |
+| `bot stats`, `bot defaults`, `bot help` | Counters, reset bot settings, help |
 
-W tekstach `{name}` wstawia nazwę węzła, a `{user}` wzmiankę `@[nadawca]`.
+In reply texts `{name}` is replaced with the node name and `{user}` with an `@[sender]` mention.
 
-**Powitania:** bot pamięta, kto już się dziś odezwał na którym kanale (tylko kanały z listy `bot reply`,
-nie DM-y). Pierwsza wiadomość dnia, która nie jest komendą, dostaje powitanie. Doba liczy się według
-czasu bota (`bot tz`), a gdy zegar nie jest ustawiony, bot nikogo nie wita. Pamięć jest tylko w RAM, więc po
-restarcie ktoś może dostać drugie powitanie tego samego dnia. Pomijane są wiadomości wyglądające na
-odpowiedzi botów (`@[...]`, `[abcd]`) i nadawcy z „bot” w nazwie, żeby boty nie witały się nawzajem.
-Jeśli kilka botów jest na tym samym kanale, ustaw im ten sam tekst powitania: wtedy koordynator
-wyśle tylko jedno.
-
-Domyślnie (bez żadnej konfiguracji) bot odpowiada na `#bot #testing #witkowo #test #gniezno
-#niechanowo #gozdowo #konin #turek`, `about` zwraca „Autonomic bot: …”, a czas liczy w polskiej
-strefie. Na każdym węźle wystarczy ustawić to, co się różni:
+Out of the box the bot answers on `#bot #testing #witkowo #test #gniezno #niechanowo #gozdowo
+#konin #turek`, `about` returns "Autonomic bot: ...", and times use Central European time. On each
+node, set only what differs, for example:
 
 ```
-bot pong Pong z Witkowa!        (na drugim: bot pong Pong z Turku!)
-bot emergency off               (jeśli nie chcesz przekazywania #emergency -> Public)
+bot pong Pong z Witkowa!        (on the other node: bot pong Pong z Turku!)
+bot emergency off               (if you don't want #emergency forwarded to Public)
 ```
 
-Bot reaguje tylko na kanały, które ma dodane w aplikacji (klucze kanałów nadal dodaje się w aplikacji).
-Jeśli dwa boty słyszą to samo `ping` na tym samym kanale, koordynator celowo puszcza tylko
-odpowiedź bliższego (mniej hopów), żeby nie spamować kanału.
+The bot only sees channels that are added to the node in the app (channel keys are still managed
+in the app). If two bots hear the same `ping` on the same channel, the coordinator deliberately lets
+only the closer one (fewer hops) answer, to keep the channel quiet.
 
-### Aktualizacja bazy MeshCore
+### Daily greeting
+
+The bot remembers who has already spoken on which channel today (reply channels only, not DMs).
+A sender's first message of the day that is not a command gets the `bot greet` text, by default
+"Cześć {user}, miłego dnia!". Days follow the bot's local time (`bot tz`); while the clock is not
+set, nobody is greeted. The memory is RAM-only, so after a reboot someone may be greeted a second
+time that day. Messages that look like bot replies (`@[...]`, `[abcd]`, `# `) and senders with
+"bot" in their name are skipped, so bots don't greet each other. If several bots share a channel,
+give them the same greeting text so the coordinator sends only one.
+
+### Updating the MeshCore base
 
 ```sh
 git submodule update --init
-bash scripts/update-meshcore.sh repeater-v1.20.0   # dowolny tag/gałąź/commit z meshcore-dev/MeshCore
-# przy konfliktach: popraw pliki w vendor/MeshCore, git -C vendor/MeshCore add ..., potem:
+bash scripts/update-meshcore.sh repeater-v1.20.0   # any tag, branch or commit of meshcore-dev/MeshCore
+# on conflicts: fix the files in vendor/MeshCore, git -C vendor/MeshCore add ..., then:
 bash scripts/update-meshcore.sh --continue
 bash scripts/verify.sh --no-build && git commit -m "Update MeshCore base to ..."
 ```
 
-Skrypt przenosi kolejkę łatek (`patches/meshcore/`) na nową bazę, eksportuje ją ponownie i przypina
-submoduł. Po wypchnięciu CI zbuduje reprezentatywne płytki.
-
+The script rebases the patch queue (`patches/meshcore/`) onto the new base, re-exports it and
+pins the submodule. After pushing, CI builds the representative boards.
 
 ## What's different from upstream MeshCore
 
@@ -90,7 +89,7 @@ of a pinned MeshCore commit. The patches add:
   `roll`, `dice`, `coin`, `status`, `channels`, `version`, `stats`, `magic8`,
   `path`, `trace`, `tracer`, `prefix`, `time`, `lora`, `id`, `neighbors`,
   `sig`, `air`)
-- Channel-aware response policy (`#bot`, `#testing` for normal commands;
+- Channel-aware response policy (configurable reply channels for normal commands;
   `#emergency` for emergency forwards to `Public`; all other channels ignored)
 - Multi-bot response coordinator with hop-aware delay, bounded TTL, and
   fingerprint-based suppression so duplicates are avoided across the mesh
@@ -103,7 +102,7 @@ of a pinned MeshCore commit. The patches add:
 See `patches/meshcore/` for the full set; each patch is a standalone commit
 re-exported from the submodule.
 
-The upstream base is MeshCore **1.17.1**, pinned to `d9296435`; local
+The upstream base is MeshCore **1.19.0**, pinned to `a2921870`; local
 changes are reproduced from the ordered patch queue.
 
 ## Supported boards
@@ -157,16 +156,14 @@ use `adafruit-nrfutil dfu serial -pkg <board>.zip -p <port>`.
 
 ## Using the bot
 
-Provision `#bot`, `#testing`, and `#emergency` with your companion app before
-using their commands or forwarding. Firmware creates `Public` on startup;
-bot preferences define channel policy names and do not create channel keys
-or membership. The default policy names are `#bot`, `#testing`,
-`#emergency`, and `Public`. Send commands on
-`#bot` (or DM the bot directly) without any prefix, for example:
+Add the reply channels (see `bot reply`) and `#emergency` to the node with your companion
+app before using their commands or forwarding. Firmware creates `Public` on startup; bot
+preferences only name the channels and do not create channel keys or membership. Send
+commands on a reply channel (or DM the bot directly) without any prefix, for example:
 
 | Command | Response |
 |---|---|
-| `ping` | `Pong` |
+| `ping` | `Pong!` (or the `bot pong` text) |
 | `hello` | `Hello @[<your-name>], from <bot-name>` |
 | `path` | Compact route summary back to you, e.g. `Path 3 hops, 2-byte hashes, SNR -6.25 \| 2751 -> ea4d -> 430d` |
 | `trace` | Active trace request along your reverse path |
@@ -183,7 +180,7 @@ In any other channel the bot stays silent (except `#emergency`, which it
 re-forwards to `Public`). Emergency forwarding stays active when ordinary
 bot commands and adverts are disabled.
 
-If you're testing alongside other Colorado bots, the response coordinator
+If you're testing alongside other bots, the response coordinator
 adds a hop-aware delay with quadratic growth (hop bias capped at 50 s,
 plus base delay and jitter) so the closest bot wins the race and others
 suppress. Response tokens are scoped to their source channel. This avoids spam on the channel.
