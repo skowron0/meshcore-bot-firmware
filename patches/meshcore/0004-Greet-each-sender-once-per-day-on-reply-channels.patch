@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: forge <bot@local>
 Date: Mon, 21 Dec 2026 22:07:15 +0100
-Subject: [PATCH 4/4] Greet each sender once per day on reply channels
+Subject: [PATCH 4/5] Greet each sender once per day on reply channels
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

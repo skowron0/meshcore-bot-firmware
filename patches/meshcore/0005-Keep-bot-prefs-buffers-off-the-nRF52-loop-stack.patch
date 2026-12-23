@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: forge <bot@local>
+Date: Wed, 23 Dec 2026 11:25:30 +0100
+Subject: [PATCH 5/5] Keep bot prefs buffers off the nRF52 loop stack
+
+The Adafruit nRF52 core gives setup()/loop() a 4 KB stack. BotPrefs grew to
+~710 bytes, and loading/saving held up to three copies plus the 716-byte file
+buffer on the stack, which can overflow it on nRF52 boards (XIAO nRF52840).
+Use one static codec scratch copy and a static file buffer instead.
+---
+ examples/companion_radio/BotPrefs.cpp  | 28 +++++++++++++++++---
+ examples/companion_radio/BotPrefs.h    |  1 +
+ examples/companion_radio/DataStore.cpp | 14 ++++++----
+ examples/companion_radio/MyMesh.cpp    | 36 +++++++++++---------------
+ examples/companion_radio/MyMesh.h      |  1 +
+ 5 files changed, 50 insertions(+), 30 deletions(-)
+
+diff --git a/examples/companion_radio/BotPrefs.cpp b/examples/companion_radio/BotPrefs.cpp
+index 504f2e36..56fcf628 100644
+--- a/examples/companion_radio/BotPrefs.cpp
++++ b/examples/companion_radio/BotPrefs.cpp
+@@ -51,6 +51,10 @@ bool optionalChannelValid(const char* value) {
+   return value[0] == 0 || channelHasShape(value, false);
+ }
+ 
++// One scratch copy for the codec, kept off the stack (the nRF52 loop task has only 4 KB).
++// The codec runs only on the main loop and these helpers never nest while it is in use.
++BotPrefs g_scratch;
++
+ void defaultChannels(BotPrefs& prefs) {
+   static const char* const extras[] = BOT_DEFAULT_EXTRA_CHANNELS;
+   copyString(prefs.bot_channel, sizeof(prefs.bot_channel), "#bot");
+@@ -237,7 +241,8 @@ bool isReplyChannel(const BotPrefs& prefs, const char* name) {
+ 
+ bool setReplyChannels(BotPrefs& prefs, const char* const names[], size_t count) {
+   if (!names || count == 0 || count > BOT_REPLY_CHANNEL_SLOTS) return false;
+-  BotPrefs updated = prefs;
++  BotPrefs& updated = g_scratch;
++  updated = prefs;
+   copyString(updated.bot_channel, sizeof(updated.bot_channel), names[0]);
+   copyString(updated.testing_channel, sizeof(updated.testing_channel), count > 1 ? names[1] : "");
+   for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
+@@ -248,9 +253,23 @@ bool setReplyChannels(BotPrefs& prefs, const char* const names[], size_t count)
+   return true;
+ }
+ 
++bool setRoleChannel(BotPrefs& prefs, bool emergency, const char* name) {
++  BotPrefs& updated = g_scratch;
++  updated = prefs;
++  if (emergency) {
++    copyString(updated.emergency_channel, sizeof(updated.emergency_channel), strcmp(name, "off") == 0 ? "" : name);
++  } else {
++    copyString(updated.public_channel, sizeof(updated.public_channel), name);
++  }
++  if (!channelConfigValid(updated)) return false;
++  prefs = updated;
++  return true;
++}
++
+ bool addReplyChannel(BotPrefs& prefs, const char* name) {
+   if (!channelHasShape(name, false) || isReplyChannel(prefs, name)) return false;
+-  BotPrefs updated = prefs;
++  BotPrefs& updated = g_scratch;
++  updated = prefs;
+   char* slot = NULL;
+   if (updated.testing_channel[0] == 0) slot = updated.testing_channel;
+   for (size_t i = 0; !slot && i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
+@@ -305,7 +324,8 @@ bool setAboutText(BotPrefs& prefs, const char* text) {
+ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len) {
+   if (!output || output_len < SERIALIZED_SIZE) return false;
+ 
+-  BotPrefs clean = prefs;
++  BotPrefs& clean = g_scratch;
++  clean = prefs;
+   validate(clean);
+ 
+   memset(output, 0, output_len);
+@@ -377,7 +397,7 @@ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs) {
+     return false;
+   }
+ 
+-  BotPrefs loaded;
++  BotPrefs& loaded = g_scratch;
+   defaults(loaded);  // fields missing from older layouts keep their defaults
+   loaded.enabled = get8(data, pos) != 0;
+   loaded.normal_delay_ms = get16(data, pos);
+diff --git a/examples/companion_radio/BotPrefs.h b/examples/companion_radio/BotPrefs.h
+index 148495ad..17206825 100644
+--- a/examples/companion_radio/BotPrefs.h
++++ b/examples/companion_radio/BotPrefs.h
+@@ -17,6 +17,7 @@ bool channelConfigValid(const BotPrefs& prefs);
+ bool isReplyChannel(const BotPrefs& prefs, const char* name);
+ // names[0] becomes the main bot channel, names[1] the testing channel, the rest fill extra slots.
+ bool setReplyChannels(BotPrefs& prefs, const char* const names[], size_t count);
++bool setRoleChannel(BotPrefs& prefs, bool emergency, const char* name);  // "off" clears emergency
+ bool addReplyChannel(BotPrefs& prefs, const char* name);     // fills the first free reply slot
+ bool removeReplyChannel(BotPrefs& prefs, const char* name);  // the last reply channel cannot be removed
+ bool setPingReply(BotPrefs& prefs, const char* text);  // empty = restore default
+diff --git a/examples/companion_radio/DataStore.cpp b/examples/companion_radio/DataStore.cpp
+index 8796e9e4..5d5b9446 100644
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -209,19 +209,22 @@ void DataStore::loadPrefs(NodePrefs& prefs) {
+ }
+ 
+ #if CMESH_BOT_ENABLED
++// Shared file buffer: kept off the stack because the nRF52 loop task only has 4 KB of stack.
++static uint8_t bot_prefs_file_buf[BOT_PREFS_SERIALIZED_SIZE];
++
+ bool DataStore::loadBotPrefs(BotPrefs& prefs) {
+   if (!_fs->exists("/bot_prefs_v1")) {
+     BotPrefsCodec::defaults(prefs);
+     return false;
+   }
+ 
+-  uint8_t data[BOT_PREFS_SERIALIZED_SIZE];
++  uint8_t* data = bot_prefs_file_buf;
+   File file = openRead(_fs, "/bot_prefs_v1");
+   bool success = false;
+   if (file) {
+     size_t file_len = file.size();
+     // Accept the current layout and the previous (v7) layout, which is migrated on load.
+-    success = (file_len == sizeof(data) || file_len == BOT_PREFS_V7_SERIALIZED_SIZE) &&
++    success = (file_len == sizeof(bot_prefs_file_buf) || file_len == BOT_PREFS_V7_SERIALIZED_SIZE) &&
+               file.read(data, file_len) == file_len && BotPrefsCodec::deserialize(data, file_len, prefs);
+     file.close();
+   }
+@@ -230,12 +233,13 @@ bool DataStore::loadBotPrefs(BotPrefs& prefs) {
+ }
+ 
+ bool DataStore::saveBotPrefs(const BotPrefs& prefs) {
+-  uint8_t data[BOT_PREFS_SERIALIZED_SIZE];
+-  if (!BotPrefsCodec::serialize(prefs, data, sizeof(data))) return false;
++  uint8_t* data = bot_prefs_file_buf;
++  const size_t data_len = sizeof(bot_prefs_file_buf);
++  if (!BotPrefsCodec::serialize(prefs, data, data_len)) return false;
+ 
+   File file = openWrite(_fs, "/bot_prefs_v1");
+   if (!file) return false;
+-  bool success = file.write(data, sizeof(data)) == sizeof(data);
++  bool success = file.write(data, data_len) == data_len;
+   file.close();
+   if (!success) _fs->remove("/bot_prefs_v1");
+   return success;
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index b6b6526f..780eef76 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -1028,19 +1028,9 @@ bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
+     bool emergency = args[0] == 'e';
+     const char *pos = args + (emergency ? 10 : 7);
+     char name[BOT_MAX_CHANNEL_NAME_LEN + 1];
+-    BotPrefs updated = bot_prefs;
+-    bool ok = botReadToken(&pos, name, sizeof(name)) && botNoMoreTokens(pos);
+-    if (ok) {
+-      if (emergency) {
+-        botCopyString(updated.emergency_channel, sizeof(updated.emergency_channel),
+-                      strcmp(name, "off") == 0 ? "" : name);
+-      } else {
+-        botCopyString(updated.public_channel, sizeof(updated.public_channel), name);
+-      }
+-      ok = BotPrefsCodec::channelConfigValid(updated);
+-    }
++    bool ok = botReadToken(&pos, name, sizeof(name)) && botNoMoreTokens(pos) &&
++              BotPrefsCodec::setRoleChannel(bot_prefs, emergency, name);
+     if (ok) {
+-      bot_prefs = updated;
+       botReplySaved(reply, reply_len, name, saveBotPrefs());
+     } else {
+       botReply(reply, reply_len, "Error: bad args, see bot help");
+@@ -2016,15 +2006,7 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+       bot_stats.parse_errors++;
+     } else if (BOT_GREETING && first_today && bot_prefs.greet_enabled &&
+                !BotGreeter::looksLikeBot(message.sender_name, message.text, message.text_len)) {
+-      BotCommandContext context;
+-      buildBotCommandContext(context, BOT_COMMAND_HELLO);
+-      StrHelper::strzcpy(context.response_target, message.sender_name, sizeof(context.response_target));
+-      char greeting[BOT_MAX_RESPONSE_LEN + 1];
+-      BotCommandResult result = BotCommands::formatTemplate(greeting, sizeof(greeting), bot_prefs.greet_text, context);
+-      if (result.text_len > 0) {
+-        scheduleBotText(message, direct_recipient, channel_idx, BOT_COMMAND_HELLO, greeting, result.text_len,
+-                        context.random_seed, false);
+-      }
++      sendBotGreeting(message, channel_idx);
+     }
+     return;
+   }
+@@ -2102,6 +2084,18 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+   scheduleBotText(message, direct_recipient, channel_idx, command.id, response, result.text_len, context.random_seed, true);
+ }
+ 
++// Separate, non-inlined frame: its buffers must not add to recordBotObservation's on the 4 KB nRF52 stack.
++__attribute__((noinline)) void MyMesh::sendBotGreeting(const BotMessage &message, uint8_t channel_idx) {
++  BotCommandContext context;
++  buildBotCommandContext(context, BOT_COMMAND_HELLO);
++  StrHelper::strzcpy(context.response_target, message.sender_name, sizeof(context.response_target));
++  char greeting[BOT_MAX_RESPONSE_LEN + 1];
++  BotCommandResult result = BotCommands::formatTemplate(greeting, sizeof(greeting), bot_prefs.greet_text, context);
++  if (result.text_len > 0) {
++    scheduleBotText(message, NULL, channel_idx, BOT_COMMAND_HELLO, greeting, result.text_len, context.random_seed, false);
++  }
++}
++
+ bool MyMesh::scheduleBotText(const BotMessage &message, const ContactInfo *direct_recipient, uint8_t channel_idx,
+                              BotCommandId command_id, const char *response, size_t response_len, uint32_t random_seed,
+                              bool record_cooldown) {
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index d084921e..ac66f9fd 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -221,6 +221,7 @@ private:
+   void applyBotPrefs();
+   bool saveBotPrefs();
+   void applyBotRuntimeSettings();
++  void sendBotGreeting(const BotMessage &message, uint8_t channel_idx);
+   bool scheduleBotText(const BotMessage &message, const ContactInfo *direct_recipient, uint8_t channel_idx,
+                        BotCommandId command_id, const char *response, size_t response_len, uint32_t random_seed,
+                        bool record_cooldown);

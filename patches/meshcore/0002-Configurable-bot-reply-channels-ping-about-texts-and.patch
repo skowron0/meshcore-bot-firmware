@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: forge <bot@local>
 Date: Mon, 21 Dec 2026 19:58:03 +0100
-Subject: [PATCH 2/4] Configurable bot reply channels, ping/about texts and bot
+Subject: [PATCH 2/5] Configurable bot reply channels, ping/about texts and bot
  CLI over handleCommand
 
 - bot reply <ch1> [ch2] [ch3] [ch4]: up to four channels the bot answers on;
