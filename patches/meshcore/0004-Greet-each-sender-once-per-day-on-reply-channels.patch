@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: forge <bot@local>
+Date: Mon, 21 Dec 2026 22:07:15 +0100
+Subject: [PATCH 4/4] Greet each sender once per day on reply channels
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- BotGreeter: RAM table (48 entries) of channel+sender keys and the local day
+  of their last message; first message of the day that is not a command gets
+  the greeting template (default 'Cześć {user}, miłego dnia!')
+- greetings go through the normal response coordinator (delays, duplicate
+  suppression); senders named *bot* and bot-looking replies are skipped
+- bot greet [on|off|reset|<text>]; prefs v8 gains greet_enabled/greet_text
+- BOT_GREETING=0 on Wio E5 boards, which have no spare flash
+---
+ examples/companion_radio/BotCommands.cpp |  4 ++
+ examples/companion_radio/BotCommands.h   |  3 +
+ examples/companion_radio/BotGreeter.cpp  | 82 +++++++++++++++++++++++
+ examples/companion_radio/BotGreeter.h    | 27 ++++++++
+ examples/companion_radio/BotPrefs.cpp    | 14 ++++
+ examples/companion_radio/BotPrefs.h      |  1 +
+ examples/companion_radio/BotTypes.h      | 17 ++++-
+ examples/companion_radio/MyMesh.cpp      | 85 ++++++++++++++++++++----
+ examples/companion_radio/MyMesh.h        |  4 ++
+ variants/wio-e5-dev/platformio.ini       |  1 +
+ variants/wio-e5-mini/platformio.ini      |  1 +
+ 11 files changed, 225 insertions(+), 14 deletions(-)
+ create mode 100644 examples/companion_radio/BotGreeter.cpp
+ create mode 100644 examples/companion_radio/BotGreeter.h
+
+diff --git a/examples/companion_radio/BotCommands.cpp b/examples/companion_radio/BotCommands.cpp
+index b3c49a1d..5b9c3587 100644
+--- a/examples/companion_radio/BotCommands.cpp
++++ b/examples/companion_radio/BotCommands.cpp
+@@ -622,6 +622,10 @@ BotCommandResult executeTest(const BotCommand& command, const BotCommandContext&
+ 
+ namespace BotCommands {
+ 
++BotCommandResult formatTemplate(char* output, size_t output_len, const char* tmpl, const BotCommandContext& context) {
++  return writeTemplate(output, output_len, tmpl, context);
++}
++
+ size_t formatTraceResult(char* output, size_t output_len, const char* target, uint32_t tag, uint8_t hash_size,
+                          const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t hop_count,
+                          int8_t tail_snr_quarters) {
+diff --git a/examples/companion_radio/BotCommands.h b/examples/companion_radio/BotCommands.h
+index adc3ef73..a4724b5c 100644
+--- a/examples/companion_radio/BotCommands.h
++++ b/examples/companion_radio/BotCommands.h
+@@ -7,6 +7,9 @@ namespace BotCommands {
+ BotCommandResult executeCommand(const BotCommand& command, const BotCommandContext& context, char* output,
+                                 size_t output_len);
+ 
++// Expand a reply template ({name}, {user}) using the command context.
++BotCommandResult formatTemplate(char* output, size_t output_len, const char* tmpl, const BotCommandContext& context);
++
+ size_t formatTraceResult(char* output, size_t output_len, const char* target, uint32_t tag, uint8_t hash_size,
+                          const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t hop_count,
+                          int8_t tail_snr_quarters);
+diff --git a/examples/companion_radio/BotGreeter.cpp b/examples/companion_radio/BotGreeter.cpp
+new file mode 100644
+index 00000000..f6a80b92
+--- /dev/null
++++ b/examples/companion_radio/BotGreeter.cpp
+@@ -0,0 +1,82 @@
++#include "BotGreeter.h"
++
++#include <ctype.h>
++#include <string.h>
++
++namespace {
++
++uint32_t fnv1a(uint32_t hash, const char* text, bool skip_hash_prefix) {
++  if (!text) return hash;
++  if (skip_hash_prefix && text[0] == '#') text++;
++  for (; *text; text++) {
++    hash ^= (uint8_t)tolower((unsigned char)*text);
++    hash *= 16777619UL;
++  }
++  return hash;
++}
++
++// Clocks before 2024-01-01 are treated as "not set" (fresh boot without time sync).
++const uint32_t kMinValidUnixTime = 1704067200UL;
++
++}
++
++namespace BotGreeter {
++
++uint32_t keyFor(const char* channel_name, const char* sender_name) {
++  uint32_t hash = fnv1a(2166136261UL, channel_name, true);
++  hash ^= 0xFF;  // separator so ("ab","c") != ("a","bc")
++  hash *= 16777619UL;
++  hash = fnv1a(hash, sender_name, false);
++  return hash ? hash : 1;
++}
++
++uint16_t localDay(uint32_t unix_time, int32_t utc_offset_seconds) {
++  if (unix_time < kMinValidUnixTime) return 0;
++  int64_t local = (int64_t)unix_time + utc_offset_seconds;
++  return (uint16_t)(local / 86400LL);
++}
++
++bool firstVisitToday(BotGreetEntry* table, size_t count, uint32_t key, uint16_t day) {
++  if (!table || count == 0 || key == 0 || day == 0) return false;
++  size_t victim = 0;
++  for (size_t i = 0; i < count; i++) {
++    if (table[i].key == key) {
++      bool first = table[i].day != day;
++      table[i].day = day;
++      return first;
++    }
++    // prefer an empty slot, then the slot seen longest ago
++    if (table[i].key == 0 || (table[victim].key != 0 && table[i].day < table[victim].day)) victim = i;
++  }
++  table[victim].key = key;
++  table[victim].day = day;
++  return true;
++}
++
++bool looksLikeBot(const char* sender_name, const char* text, size_t text_len) {
++  for (const char* p = sender_name; p && p[0] && p[1] && p[2]; p++) {
++    if (tolower((unsigned char)p[0]) == 'b' && tolower((unsigned char)p[1]) == 'o' &&
++        tolower((unsigned char)p[2]) == 't') {
++      return true;
++    }
++  }
++  if (!text) return false;
++  if (text_len >= BOT_GROUP_RESPONSE_GUARD_PREFIX_LEN &&
++      memcmp(text, BOT_GROUP_RESPONSE_GUARD_PREFIX, BOT_GROUP_RESPONSE_GUARD_PREFIX_LEN) == 0) {
++    return true;
++  }
++  if (text_len >= 7 && text[0] == '[' && text[5] == ']' && text[6] == ' ' && isxdigit((unsigned char)text[1]) &&
++      isxdigit((unsigned char)text[2]) && isxdigit((unsigned char)text[3]) && isxdigit((unsigned char)text[4])) {
++    return true;
++  }
++  for (size_t i = 0; i + 1 < text_len; i++) {
++    if (text[i] == '@' && text[i + 1] == '[') return true;
++  }
++  return false;
++}
++
++void clear(BotGreetEntry* table, size_t count) {
++  if (table && count) memset(table, 0, sizeof(BotGreetEntry) * count);
++}
++
++}
+diff --git a/examples/companion_radio/BotGreeter.h b/examples/companion_radio/BotGreeter.h
+new file mode 100644
+index 00000000..db424a19
+--- /dev/null
++++ b/examples/companion_radio/BotGreeter.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "BotTypes.h"
++
++#include <stddef.h>
++#include <stdint.h>
++
++// Remembers who already spoke on which channel today, so the bot can greet each person once per
++// local day and channel. RAM only: after a reboot people may be greeted once more that day.
++namespace BotGreeter {
++
++// Key for (channel, sender); case-insensitive, a leading '#' on the channel is ignored. Never 0.
++uint32_t keyFor(const char* channel_name, const char* sender_name);
++
++// Local day number (days since 1970) for a Unix time and UTC offset; 0 when the clock is not set.
++uint16_t localDay(uint32_t unix_time, int32_t utc_offset_seconds);
++
++// Records the visit and returns true when it is the first one for this key on `day`.
++bool firstVisitToday(BotGreetEntry* table, size_t count, uint32_t key, uint16_t day);
++
++// Heuristic used to avoid bots greeting each other: true for senders with "bot" in the name and for
++// texts that look like bot replies (an @[mention], a "[abcd] " request token or the "# " guard prefix).
++bool looksLikeBot(const char* sender_name, const char* text, size_t text_len);
++
++void clear(BotGreetEntry* table, size_t count);
++
++}
+diff --git a/examples/companion_radio/BotPrefs.cpp b/examples/companion_radio/BotPrefs.cpp
+index b19180d4..504f2e36 100644
+--- a/examples/companion_radio/BotPrefs.cpp
++++ b/examples/companion_radio/BotPrefs.cpp
+@@ -158,6 +158,8 @@ void defaults(BotPrefs& prefs) {
+   prefs.time_mode = BOT_DEFAULT_TIME_MODE;
+   prefs.prefixless_args = false;
+   prefs.response_tokens = false;
++  prefs.greet_enabled = true;
++  copyString(prefs.greet_text, sizeof(prefs.greet_text), BOT_DEFAULT_GREET_TEXT);
+   copyString(prefs.ping_reply, sizeof(prefs.ping_reply), BOT_DEFAULT_PING_REPLY);
+   copyString(prefs.about_text, sizeof(prefs.about_text), BOT_DEFAULT_ABOUT_TEXT);
+ }
+@@ -191,6 +193,8 @@ void validate(BotPrefs& prefs) {
+   prefs.about_text[BOT_MAX_ABOUT_TEXT_LEN] = 0;
+   if (prefs.ping_reply[0] == 0) copyString(prefs.ping_reply, sizeof(prefs.ping_reply), BOT_DEFAULT_PING_REPLY);
+   if (prefs.about_text[0] == 0) copyString(prefs.about_text, sizeof(prefs.about_text), BOT_DEFAULT_ABOUT_TEXT);
++  prefs.greet_text[BOT_MAX_GREET_TEXT_LEN] = 0;
++  if (prefs.greet_text[0] == 0) copyString(prefs.greet_text, sizeof(prefs.greet_text), BOT_DEFAULT_GREET_TEXT);
+   for (size_t i = 0; i < BOT_KNOWN_BOT_SLOTS; i++) {
+     prefs.known_bots[i].flags &= BOT_KNOWN_BOT_FLAG_SUPPRESS_NORMAL;
+     prefs.known_bots[i].label[BOT_KNOWN_BOT_LABEL_LEN - 1] = 0;
+@@ -286,6 +290,12 @@ bool setPingReply(BotPrefs& prefs, const char* text) {
+   return true;
+ }
+ 
++bool setGreetText(BotPrefs& prefs, const char* text) {
++  if (boundedStrLen(text, BOT_MAX_GREET_TEXT_LEN + 1) > BOT_MAX_GREET_TEXT_LEN) return false;
++  copyTemplate(prefs.greet_text, sizeof(prefs.greet_text), text, BOT_DEFAULT_GREET_TEXT);
++  return true;
++}
++
+ bool setAboutText(BotPrefs& prefs, const char* text) {
+   if (boundedStrLen(text, BOT_MAX_ABOUT_TEXT_LEN + 1) > BOT_MAX_ABOUT_TEXT_LEN) return false;
+   copyTemplate(prefs.about_text, sizeof(prefs.about_text), text, BOT_DEFAULT_ABOUT_TEXT);
+@@ -335,6 +345,8 @@ bool serialize(const BotPrefs& prefs, uint8_t* output, size_t output_len) {
+   put8(output, pos, clean.time_mode);
+   put8(output, pos, clean.prefixless_args ? 1 : 0);
+   put8(output, pos, clean.response_tokens ? 1 : 0);
++  put8(output, pos, clean.greet_enabled ? 1 : 0);
++  putFixedString(output, pos, clean.greet_text, BOT_MAX_GREET_TEXT_LEN + 1);
+ 
+   if (pos != SERIALIZED_SIZE) return false;
+   uint32_t checksum = checksumBytes(&output[12], SERIALIZED_SIZE - 12);
+@@ -397,6 +409,8 @@ bool deserialize(const uint8_t* data, size_t data_len, BotPrefs& prefs) {
+     loaded.time_mode = get8(data, pos);
+     loaded.prefixless_args = get8(data, pos) != 0;
+     loaded.response_tokens = get8(data, pos) != 0;
++    loaded.greet_enabled = get8(data, pos) != 0;
++    getFixedString(data, pos, loaded.greet_text, sizeof(loaded.greet_text));
+   } else {
+     // v7 files: fields added in v8 keep this fork's defaults; drop default extras that clash with stored channels
+     for (size_t i = 0; i < BOT_EXTRA_REPLY_CHANNEL_SLOTS; i++) {
+diff --git a/examples/companion_radio/BotPrefs.h b/examples/companion_radio/BotPrefs.h
+index 7fc07536..148495ad 100644
+--- a/examples/companion_radio/BotPrefs.h
++++ b/examples/companion_radio/BotPrefs.h
+@@ -21,6 +21,7 @@ bool addReplyChannel(BotPrefs& prefs, const char* name);     // fills the first
+ bool removeReplyChannel(BotPrefs& prefs, const char* name);  // the last reply channel cannot be removed
+ bool setPingReply(BotPrefs& prefs, const char* text);  // empty = restore default
+ bool setAboutText(BotPrefs& prefs, const char* text);  // empty = restore default
++bool setGreetText(BotPrefs& prefs, const char* text);  // empty = restore default
+ 
+ uint32_t commandMaskFor(BotCommandId command_id);
+ bool commandEnabled(const BotPrefs& prefs, BotCommandId command_id);
+diff --git a/examples/companion_radio/BotTypes.h b/examples/companion_radio/BotTypes.h
+index 8b5bcbfd..83b8cda1 100644
+--- a/examples/companion_radio/BotTypes.h
++++ b/examples/companion_radio/BotTypes.h
+@@ -59,9 +59,15 @@
+ #define BOT_TIME_MODE_NODE_TZ 0    // use the node's "set tz.offset" value
+ #define BOT_TIME_MODE_EU_CENTRAL 1 // CET/CEST with automatic EU daylight saving (Poland)
+ #define BOT_DEFAULT_TIME_MODE BOT_TIME_MODE_EU_CENTRAL
++#define BOT_MAX_GREET_TEXT_LEN 63
++#define BOT_DEFAULT_GREET_TEXT "Cześć {user}, miłego dnia!"
++#define BOT_GREET_SLOTS 48
++#ifndef BOT_GREETING
++#define BOT_GREETING 1  // 0 on boards without spare flash (Wio E5)
++#endif
+ #define BOT_PREFS_SERIALIZED_SIZE                                                                         \
+   (BOT_PREFS_V7_SERIALIZED_SIZE + BOT_EXTRA_REPLY_CHANNEL_SLOTS * (BOT_MAX_CHANNEL_NAME_LEN + 1) + \
+-   (BOT_MAX_PING_REPLY_LEN + 1) + (BOT_MAX_ABOUT_TEXT_LEN + 1) + 3)
++   (BOT_MAX_PING_REPLY_LEN + 1) + (BOT_MAX_ABOUT_TEXT_LEN + 1) + 3 + 1 + (BOT_MAX_GREET_TEXT_LEN + 1))
+ #define BOT_HOP_STEP_MILLIS_DEFAULT 2000U
+ #define BOT_HOP_STEP_MILLIS_MAX 30000U
+ #define BOT_HOP_GROW_MILLIS 400UL
+@@ -342,6 +348,11 @@ struct BotEmergencyForward {
+   size_t part_lens[BOT_EMERGENCY_MAX_PARTS];
+ };
+ 
++struct BotGreetEntry {
++  uint32_t key;  // BotGreeter::keyFor(channel, sender); 0 = empty
++  uint16_t day;  // local day of the last message
++};
++
+ struct BotPrefs {
+   bool enabled;
+   uint16_t normal_delay_ms;
+@@ -363,6 +374,8 @@ struct BotPrefs {
+   uint8_t time_mode;            // BOT_TIME_MODE_*
+   bool prefixless_args;         // allow "roll 20" without '!' on channels; false = bare command words only
+   bool response_tokens;         // prefix group replies with "[abcd] " request tokens for inter-bot suppression
++  bool greet_enabled;           // greet each sender once per local day on reply channels
++  char greet_text[BOT_MAX_GREET_TEXT_LEN + 1];  // template, same placeholders as ping_reply
+   BotKnownBotEntry known_bots[BOT_KNOWN_BOT_SLOTS];
+   uint32_t prefs_load_failures;
+   uint32_t prefs_save_failures;
+@@ -397,5 +410,5 @@ static_assert(sizeof(BotCoordinatorPending) <= 32, "BotCoordinatorPending RAM bu
+ static_assert(sizeof(BotCoordinatorRecent) <= 24, "BotCoordinatorRecent RAM budget exceeded");
+ static_assert(sizeof(BotCoordinatorReady) <= 24, "BotCoordinatorReady RAM budget exceeded");
+ static_assert(sizeof(BotEmergencyForward) <= 480, "BotEmergencyForward RAM budget exceeded");
+-static_assert(sizeof(BotPrefs) <= 680, "BotPrefs RAM budget exceeded");
++static_assert(sizeof(BotPrefs) <= 760, "BotPrefs RAM budget exceeded");
+ static_assert(sizeof(BotStats) <= 64, "BotStats RAM budget exceeded");
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 37301830..b6b6526f 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -15,6 +15,7 @@
+ #include "BotCommands.h"
+ #include "BotPolicy.h"
+ #include "BotPrefs.h"
++#include "BotGreeter.h"
+ #include "EmergencyForwarder.h"
+ #include "FirmwareBot.h"
+ #include "KnownBotRegistry.h"
+@@ -928,7 +929,7 @@ bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
+   }
+   if (strcmp(args, "help") == 0) {
+     botReply(reply, reply_len,
+-             "bot [on|off|reply [add|remove]|emergency|public|pong|about|tz|args|tokens|delay|advert|known|commands|stats|defaults]");
++             "bot [on|off|reply [add|remove]|emergency|public|pong|about|greet|tz|args|tokens|delay|advert|known|commands|stats|defaults]");
+     return true;
+   }
+   if (strcmp(args, "enable") == 0 || strcmp(args, "on") == 0) {
+@@ -1047,6 +1048,31 @@ bool MyMesh::handleBotCLI(const char *args, char *reply, size_t reply_len) {
+     return true;
+   }
+   // bot pong [text|reset], bot about [text|reset]  - {name} = node name, {user} = @[sender]
++  // bot greet [on|off|reset|<text>]
++  if (memcmp(args, "greet", 5) == 0 && (args[5] == 0 || args[5] == ' ')) {
++#if !BOT_GREETING
++    botReply(reply, reply_len, "Error: not in this build");
++    return true;
++#endif
++    const char *text = args + 5;
++    botSkipSpaces(&text);
++    if (*text == 0) {
++      botReply(reply, reply_len, "> greet %s: %s", bot_prefs.greet_enabled ? "on" : "off", bot_prefs.greet_text);
++      return true;
++    }
++    bool ok = true;
++    if (strcmp(text, "on") == 0 || strcmp(text, "off") == 0) {
++      bot_prefs.greet_enabled = text[1] == 'n';
++    } else {
++      ok = BotPrefsCodec::setGreetText(bot_prefs, strcmp(text, "reset") == 0 ? "" : text);
++    }
++    if (ok) {
++      botReplySaved(reply, reply_len, bot_prefs.greet_enabled ? bot_prefs.greet_text : "greet off", saveBotPrefs());
++    } else {
++      botReply(reply, reply_len, "Error: text too long");
++    }
++    return true;
++  }
+   bool is_pong = strcmp(args, "pong") == 0 || memcmp(args, "pong ", 5) == 0;
+   bool is_about = strcmp(args, "about") == 0 || memcmp(args, "about ", 6) == 0;
+   if (is_pong || is_about) {
+@@ -1973,9 +1999,33 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+   sendQueuedBotResponses();
+ 
+   BotCommand command;
+-  if (!FirmwareBot::parseCommand(message.text, message.text_len, &command,
+-                                 BotPolicy::isPrefixlessCommandAllowed(message.channel_kind))) {
+-    if (message.text_len > 0 && (message.text[0] == '!' || message.text[0] == '/')) bot_stats.parse_errors++;
++  bool is_command = FirmwareBot::parseCommand(message.text, message.text_len, &command,
++                                              BotPolicy::isPrefixlessCommandAllowed(message.channel_kind));
++#if BOT_GREETING
++  // First message of the day from this sender on this channel: greet (commands get their normal reply instead).
++  bool first_today = !direct_recipient && message.sender_name[0] &&
++                     BotGreeter::firstVisitToday(bot_greetings, BOT_GREET_SLOTS,
++                                                 BotGreeter::keyFor(message.channel_name, message.sender_name),
++                                                 BotGreeter::localDay(getRTCClock()->getCurrentTime(),
++                                                                      FirmwareBot::localTimeOffsetSeconds()));
++#else
++  const bool first_today = false;
++#endif
++  if (!is_command) {
++    if (message.text_len > 0 && (message.text[0] == '!' || message.text[0] == '/')) {
++      bot_stats.parse_errors++;
++    } else if (BOT_GREETING && first_today && bot_prefs.greet_enabled &&
++               !BotGreeter::looksLikeBot(message.sender_name, message.text, message.text_len)) {
++      BotCommandContext context;
++      buildBotCommandContext(context, BOT_COMMAND_HELLO);
++      StrHelper::strzcpy(context.response_target, message.sender_name, sizeof(context.response_target));
++      char greeting[BOT_MAX_RESPONSE_LEN + 1];
++      BotCommandResult result = BotCommands::formatTemplate(greeting, sizeof(greeting), bot_prefs.greet_text, context);
++      if (result.text_len > 0) {
++        scheduleBotText(message, direct_recipient, channel_idx, BOT_COMMAND_HELLO, greeting, result.text_len,
++                        context.random_seed, false);
++      }
++    }
+     return;
+   }
+   if ((command.id != BOT_COMMAND_UNKNOWN && command.id != BOT_COMMAND_UNSUPPORTED &&
+@@ -2049,29 +2099,35 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+     return;
+   }
+ 
++  scheduleBotText(message, direct_recipient, channel_idx, command.id, response, result.text_len, context.random_seed, true);
++}
++
++bool MyMesh::scheduleBotText(const BotMessage &message, const ContactInfo *direct_recipient, uint8_t channel_idx,
++                             BotCommandId command_id, const char *response, size_t response_len, uint32_t random_seed,
++                             bool record_cooldown) {
+   char final_response[BOT_MAX_RESPONSE_LEN + 1];
+   size_t final_response_len = 0;
+-  if (!botFormatResponseForChannel(message, response, result.text_len, final_response, sizeof(final_response), &final_response_len)) {
++  if (!botFormatResponseForChannel(message, response, response_len, final_response, sizeof(final_response), &final_response_len)) {
+     bot_stats.send_failures++;
+-    return;
++    return false;
+   }
+ 
+   BotFingerprint request_fingerprint = FirmwareBot::fingerprintFor(message);
+   if (!direct_recipient && ResponseCoordinator::recentlyAnswered(bot_coordinator_recent, BOT_COORDINATOR_RECENT_SLOTS,
+                                                                  FirmwareBot::requestToken(request_fingerprint), message.channel_kind, _ms->getMillis())) {
+     bot_stats.suppressed_responses++;
+-    return;
++    return false;
+   }
+   BotFingerprint response_fingerprint = FirmwareBot::responseFingerprintFor(message, final_response, final_response_len);
+   BotFingerprint fingerprint;
+   uint32_t due_at_millis = 0;
+   uint32_t bot_identity_seed;
+   memcpy(&bot_identity_seed, self_id.pub_key, sizeof(bot_identity_seed));
+-  uint32_t jitter_seed = (uint32_t)request_fingerprint.value ^ bot_identity_seed ^ context.random_seed;
++  uint32_t jitter_seed = (uint32_t)request_fingerprint.value ^ bot_identity_seed ^ random_seed;
+   if (jitter_seed == 0) jitter_seed = 1;
+   uint8_t queue_depth = (uint8_t)_mgr->getOutboundTotal();
+   BotCoordinatorScheduleResult schedule = ResponseCoordinator::schedule(bot_coordinator_pending, BOT_COORDINATOR_PENDING_SLOTS,
+-                                                                        message, command.id, request_fingerprint,
++                                                                        message, command_id, request_fingerprint,
+                                                                         response_fingerprint, _ms->getMillis(),
+                                                                         jitter_seed, bot_identity_seed,
+                                                                         queue_depth, bot_prefs.normal_delay_ms,
+@@ -2079,17 +2135,21 @@ void MyMesh::recordBotObservation(const BotMessage &message, const ContactInfo *
+                                                                         &fingerprint, &due_at_millis);
+   if (schedule == BOT_COORDINATOR_NO_SPACE || schedule == BOT_COORDINATOR_NOT_NORMAL) {
+     bot_stats.send_failures++;
+-    return;
++    return false;
+   }
+ 
+   bot_stats.eligible_messages++;
+   bot_stats.pending_responses++;
+-  FirmwareBot::recordCommandCooldown(bot_command_cooldowns, BOT_COMMAND_COOLDOWN_SLOTS, command.id, _ms->getMillis(),
+-                                     BOT_COMMAND_COOLDOWN_MILLIS);
++  if (record_cooldown) {
++    FirmwareBot::recordCommandCooldown(bot_command_cooldowns, BOT_COMMAND_COOLDOWN_SLOTS, command_id, _ms->getMillis(),
++                                       BOT_COMMAND_COOLDOWN_MILLIS);
++  }
+   if (!enqueueBotResponse(message, direct_recipient, channel_idx, final_response, final_response_len, fingerprint, response_fingerprint)) {
+     ResponseCoordinator::cancel(bot_coordinator_pending, BOT_COORDINATOR_PENDING_SLOTS, fingerprint);
+     bot_stats.send_failures++;
++    return false;
+   }
++  return true;
+ }
+ 
+ void MyMesh::sendQueuedBotResponses() {
+@@ -2650,6 +2710,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
+   ResponseCoordinator::clear(bot_coordinator_pending, BOT_COORDINATOR_PENDING_SLOTS);
+   ResponseCoordinator::clearRecent(bot_coordinator_recent, BOT_COORDINATOR_RECENT_SLOTS);
+   KnownBotRegistry::clear(known_bot_entries, BOT_KNOWN_BOT_SLOTS);
++  BotGreeter::clear(bot_greetings, BOT_GREET_SLOTS);
+   next_bot_local_advert = 0;
+   next_bot_flood_advert = 0;
+ #endif
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index 83506364..d084921e 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -221,6 +221,9 @@ private:
+   void applyBotPrefs();
+   bool saveBotPrefs();
+   void applyBotRuntimeSettings();
++  bool scheduleBotText(const BotMessage &message, const ContactInfo *direct_recipient, uint8_t channel_idx,
++                       BotCommandId command_id, const char *response, size_t response_len, uint32_t random_seed,
++                       bool record_cooldown);
+   void formatBotReplyChannels(char *output, size_t output_len);
+   bool handleBotCLI(const char *args, char *reply, size_t reply_len);
+   void observeBotDirectMessage(const ContactInfo &from, uint32_t sender_timestamp, const uint8_t *sender_prefix,
+@@ -345,6 +348,7 @@ private:
+   BotCoordinatorPending bot_coordinator_pending[BOT_COORDINATOR_PENDING_SLOTS];
+   BotCoordinatorRecent bot_coordinator_recent[BOT_COORDINATOR_RECENT_SLOTS];
+   BotKnownBotEntry known_bot_entries[BOT_KNOWN_BOT_SLOTS];
++  BotGreetEntry bot_greetings[BOT_GREET_SLOTS];
+   BotNeighbor bot_neighbors[BOT_NEIGHBOR_SLOTS];
+   unsigned long next_bot_local_advert;
+   unsigned long next_bot_flood_advert;
+diff --git a/variants/wio-e5-dev/platformio.ini b/variants/wio-e5-dev/platformio.ini
+index 82b3781e..cc6cacb3 100644
+--- a/variants/wio-e5-dev/platformio.ini
++++ b/variants/wio-e5-dev/platformio.ini
+@@ -43,6 +43,7 @@ build_src_filter = ${lora_e5.build_src_filter}
+ [env:wio-e5_companion_radio_usb]
+ extends = lora_e5
+ build_flags = ${lora_e5.build_flags}
++  -D BOT_GREETING=0  ; no spare flash for the daily greeting
+   -D LORA_TX_POWER=22
+   -D MAX_CONTACTS=100
+   -D MAX_GROUP_CHANNELS=8
+diff --git a/variants/wio-e5-mini/platformio.ini b/variants/wio-e5-mini/platformio.ini
+index 8149b8e0..256cd6d8 100644
+--- a/variants/wio-e5-mini/platformio.ini
++++ b/variants/wio-e5-mini/platformio.ini
+@@ -39,6 +39,7 @@ build_src_filter = ${lora_e5_mini.build_src_filter}
+ [env:wio-e5-mini_companion_radio_usb]
+ extends = lora_e5_mini
+ build_flags = ${lora_e5_mini.build_flags}
++  -D BOT_GREETING=0  ; no spare flash for the daily greeting
+   -I src/helpers/ui/companion-orig
+   -D LORA_TX_POWER=22
+   -D MAX_CONTACTS=100

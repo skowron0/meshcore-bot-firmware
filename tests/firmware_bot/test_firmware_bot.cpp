@@ -8,6 +8,7 @@
 #include "BotCommands.h"
 #include "BotPolicy.h"
 #include "BotPrefs.h"
+#include "BotGreeter.h"
 #include "EmergencyForwarder.h"
 #include "FirmwareBot.h"
 #include "KnownBotRegistry.h"
@@ -2020,6 +2021,72 @@ static void test_strict_prefixless_commands() {
   assert(FirmwareBot::parseCommand("roll 20", 7, &command, true));
 }
 
+static void test_daily_greeting_tracker() {
+  BotGreetEntry table[3];
+  BotGreeter::clear(table, 3);
+  const uint32_t noon = 1766318400UL;  // 2025-12-21 12:00 UTC
+  uint16_t day = BotGreeter::localDay(noon, 3600);
+  assert(day != 0);
+  assert(BotGreeter::localDay(1000, 3600) == 0);  // clock not set -> no greetings
+  assert(!BotGreeter::firstVisitToday(table, 3, BotGreeter::keyFor("#bot", "jan"), 0));
+
+  uint32_t jan_bot = BotGreeter::keyFor("#bot", "Jan");
+  assert(jan_bot == BotGreeter::keyFor("bot", "JAN"));
+  assert(jan_bot != BotGreeter::keyFor("#turek", "Jan"));
+  assert(BotGreeter::keyFor("ab", "c") != BotGreeter::keyFor("a", "bc"));
+
+  assert(BotGreeter::firstVisitToday(table, 3, jan_bot, day));
+  assert(!BotGreeter::firstVisitToday(table, 3, jan_bot, day));       // second message same day
+  uint32_t jan_turek = BotGreeter::keyFor("#turek", "Jan");
+  assert(BotGreeter::firstVisitToday(table, 3, jan_turek, day));      // other channel counts separately
+  assert(BotGreeter::firstVisitToday(table, 3, jan_bot, day + 1));    // next day
+  assert(!BotGreeter::firstVisitToday(table, 3, jan_bot, day + 1));
+
+  // midnight local time: 22:59:59 UTC is still the same day in CET, 23:00 UTC is the next one
+  uint32_t before = 1766357999UL, after = 1766358000UL;  // 2025-12-21 22:59:59 / 23:00:00 UTC
+  assert(BotGreeter::localDay(before, 3600) + 1 == BotGreeter::localDay(after, 3600));
+
+  // full table: the entry seen longest ago is replaced
+  uint32_t ola = BotGreeter::keyFor("#bot", "Ola");
+  uint32_t ewa = BotGreeter::keyFor("#bot", "Ewa");
+  assert(BotGreeter::firstVisitToday(table, 3, ola, day + 1));
+  assert(BotGreeter::firstVisitToday(table, 3, ewa, day + 1));     // evicts jan_turek (day)
+  assert(!BotGreeter::firstVisitToday(table, 3, ola, day + 1));
+  assert(!BotGreeter::firstVisitToday(table, 3, jan_bot, day + 1));
+  assert(BotGreeter::firstVisitToday(table, 3, jan_turek, day + 1));
+
+  assert(BotGreeter::looksLikeBot("Bot Witkowo", "hej", 3));
+  assert(BotGreeter::looksLikeBot("Jan", "Cześć @[Ola], miłego dnia!", strlen("Cześć @[Ola], miłego dnia!")));
+  assert(BotGreeter::looksLikeBot("Jan", "[1a2b] Pong!", 12));
+  assert(BotGreeter::looksLikeBot("Jan", "# help", 6));
+  assert(!BotGreeter::looksLikeBot("Jan", "dzień dobry", strlen("dzień dobry")));
+  assert(!BotGreeter::looksLikeBot("Bo", "ok [x]", 6));
+}
+
+static void test_greet_prefs() {
+  BotPrefs prefs;
+  BotPrefsCodec::defaults(prefs);
+  assert(prefs.greet_enabled);
+  assert(strcmp(prefs.greet_text, BOT_DEFAULT_GREET_TEXT) == 0);
+  assert(BotPrefsCodec::setGreetText(prefs, "Witaj {user} na {name}"));
+  prefs.greet_enabled = false;
+  uint8_t data[BOT_PREFS_SERIALIZED_SIZE];
+  assert(BotPrefsCodec::serialize(prefs, data, sizeof(data)));
+  BotPrefs loaded;
+  assert(BotPrefsCodec::deserialize(data, sizeof(data), loaded));
+  assert(!loaded.greet_enabled);
+  assert(strcmp(loaded.greet_text, "Witaj {user} na {name}") == 0);
+
+  BotCommandContext context = make_context();
+  strncpy(context.response_target, "Ola", sizeof(context.response_target) - 1);
+  char out[BOT_MAX_RESPONSE_LEN + 1];
+  BotCommandResult result = BotCommands::formatTemplate(out, sizeof(out), loaded.greet_text, context);
+  assert(result.code == BOT_COMMAND_RESULT_OK);
+  assert(strcmp(out, "Witaj @[Ola] na cm-bot") == 0);
+  assert(BotPrefsCodec::setGreetText(prefs, ""));
+  assert(strcmp(prefs.greet_text, BOT_DEFAULT_GREET_TEXT) == 0);
+}
+
 int main() {
   test_command_registry();
   test_channel_policy();
@@ -2034,6 +2101,8 @@ int main() {
   test_fork_defaults();
   test_eu_central_time();
   test_strict_prefixless_commands();
+  test_daily_greeting_tracker();
+  test_greet_prefs();
   test_reply_templates();
   test_bot_prefs_v8_round_trip_and_v7_migration();
   test_normalize_text();
