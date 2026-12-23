@@ -215,15 +215,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          name: Colorado Mesh Bot Firmware ${{ needs.enumerate.outputs.version }}
+          name: MeshCore Bot Firmware ${{ needs.enumerate.outputs.version }}
           tag_name: ${{ github.ref_name }}
           draft: true
           prerelease: ${{ contains(needs.enumerate.outputs.version, '-') }}
           generate_release_notes: true
           body: |
-            Companion-radio firmware for the Colorado Mesh.
+            MeshCore companion-radio firmware with the built-in bot (fork of Colorado Mesh).
 
-            **Built environments:** ${{ needs.enumerate.outputs.env_count }} companion USB+BLE targets across ESP32, NRF52, RP2040, and STM32 platforms.
+            **Built environments:** ${{ needs.enumerate.outputs.env_count }} companion USB/BLE targets (see `release-targets.txt` and `manifest.json`).
 
             See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for changes in this version.
 
