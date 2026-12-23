@@ -6,10 +6,9 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
 
 ## [Unreleased]
 
-### Added
+## [cmesh-bot-v0.3.0] - 2026-12-23
 
-- Daily greeting: the first non-command message of the day from a sender on a reply channel gets
-  `bot greet` text (default "Cześć {user}, miłego dnia!"); `bot greet on|off|reset|<text>`.
+First release of the skowron0 fork: one firmware image for every node, configured at runtime.
 
 ### Changed
 
@@ -18,21 +17,26 @@ follows the `cmesh-bot-vX.Y.Z` scheme described in [RELEASE.md](RELEASE.md).
   now lives in `src/helpers/CompanionNodePrefs.h` and is namespaced the same way.
 - Upstream 1.19 forwards unsolicited contact responses to the app as a bounded binary push;
   the packet-safety test now asserts that behaviour instead of dropping them.
-- Bot time replies follow the node's `tz.offset` preference; the build-time
-  `BOT_LOCAL_TIME_OFFSET_SECONDS=-21600` production flag was removed.
+- Bot time follows `bot tz`: automatic CET/CEST (default) or the node's `tz.offset`; the
+  build-time `BOT_LOCAL_TIME_OFFSET_SECONDS=-21600` production flag was removed.
+- Defaults match the previous hand-edited skowron0 build: reply channels `#bot #testing #witkowo
+  #test #gniezno #niechanowo #gozdowo #konin #turek`, "Autonomic bot" about text, bare-word
+  prefixless commands (`bot args off`), no `[abcd]` request-token prefix on replies (`bot tokens off`).
+- STM32 builds drop the long `help <command>` texts (`BOT_COMPACT_HELP`) to stay within flash.
+- README is English only.
 
 ### Added
 
 - `bot ...` commands run through the regular companion CLI (`handleCommand`), so they work
   from the app's CLI screen and remote admin, not only the rescue serial console.
-- `bot reply` (up to four reply channels, names without `#` allowed), `bot emergency <ch|off>`,
-  `bot public`, `bot pong` and `bot about` with `{name}` / `{user}` placeholders, `bot defaults`.
+- `bot reply` (up to 10 reply channels, `add`/`remove`, names without `#` allowed),
+  `bot emergency <ch|off>`, `bot public`, `bot pong`, `bot about` with `{name}` / `{user}`
+  placeholders, `bot tz`, `bot args`, `bot tokens`, `bot defaults`.
+- Daily greeting: the first non-command message of the day from a sender on a reply channel gets
+  `bot greet` text (default "Cześć {user}, miłego dnia!"); `bot greet on|off|reset|<text>`.
+  Compiled out on Wio E5 boards (`BOT_GREETING=0`), which have no spare flash.
 - `scripts/update-meshcore.sh` to rebase the patch queue onto a new upstream ref.
-- Bot prefs v8; v7 files are migrated on load (new fields take defaults).
-- Ported the skowron0 local build changes as runtime settings with the same defaults: reply
-  channels `#witkowo #test #gniezno #niechanowo #gozdowo #konin #turek` (up to 10 total,
-  `bot reply add/remove`), "Autonomic bot" about text, automatic CET/CEST time (`bot tz`),
-  bare-word prefixless commands (`bot args`), no request-token prefix on replies (`bot tokens`).
+- Bot prefs v8; v7 files are migrated on load (added fields take defaults).
 
 ## [cmesh-bot-v0.2.3] - 2026-10-12
 

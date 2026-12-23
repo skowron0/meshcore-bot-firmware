@@ -39,10 +39,10 @@ git push origin cmesh-bot-vX.Y.Z
 ```
 
 The `release.yml` workflow will start automatically. Track progress at
-<https://github.com/Colorado-Mesh/meshcore-bot-firmware/actions>.
+<https://github.com/skowron0/meshcore-bot-firmware/actions>.
 
 When the workflow finishes, a **draft** release will appear at
-<https://github.com/Colorado-Mesh/meshcore-bot-firmware/releases>.
+<https://github.com/skowron0/meshcore-bot-firmware/releases>.
 Review the full matrix, compare `manifest.json` with the expected environment
 count, verify `SHA256SUMS`, paste in the CHANGELOG entry as the description,
 and publish. Build success alone is insufficient if any target assets are missing.

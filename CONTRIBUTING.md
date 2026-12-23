@@ -94,7 +94,7 @@ pin); see [RELEASE.md](RELEASE.md).
 
 ## Reporting bugs
 
-[Open an issue](https://github.com/Colorado-Mesh/meshcore-bot-firmware/issues/new/choose).
+[Open an issue](https://github.com/skowron0/meshcore-bot-firmware/issues/new/choose).
 For firmware bugs, include the output of `bot stats` (over USB CLI rescue),
 the firmware version, board, and a minimal reproduction.
 
