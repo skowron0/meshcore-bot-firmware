@@ -31,6 +31,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       shards: ${{ steps.shards.outputs.shards }}
       env_count: ${{ steps.shards.outputs.env_count }}
+      shard_total: ${{ steps.shards.outputs.shard_total }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -63,11 +64,14 @@ jobs:
           count=$(printf '%s\n' "$envs" | wc -l | tr -d ' ')
           echo "env_count=$count" >> "$GITHUB_OUTPUT"
           echo "Found $count companion USB+BLE environments."
-          shards=$(jq -nc '[range(0;8)]')
+          total=$(( count < 8 ? count : 8 ))
+          if [ "$total" -lt 1 ]; then echo "No release environments." >&2; exit 1; fi
+          shards=$(jq -nc --argjson n "$total" '[range(0;$n)]')
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "shard_total=$total" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build shard ${{ matrix.shard }}/8
+    name: Build shard ${{ matrix.shard }}/${{ needs.enumerate.outputs.shard_total }}
     needs: enumerate
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -114,7 +118,7 @@ jobs:
         run: |
           envs=$(bash scripts/list-release-companion-envs.sh)
           shard_envs=$(printf '%s\n' "$envs" \
-                       | awk -v shard=${{ matrix.shard }} -v total=8 'NR%total==shard')
+                       | awk -v shard=${{ matrix.shard }} -v total=${{ needs.enumerate.outputs.shard_total }} 'NR%total==shard')
           printf 'envs<<EOF\n%s\nEOF\n' "$shard_envs" >> "$GITHUB_OUTPUT"
           shard_count=$(printf '%s\n' "$shard_envs" | grep -c . || true)
           echo "Shard ${{ matrix.shard }}: building $shard_count envs"

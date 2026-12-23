@@ -3,6 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MESHCORE_DIR="${MESHCORE_DIR:-${ROOT_DIR}/vendor/MeshCore}"
+# Optional allowlist: when it names any environment, only those are released.
+TARGETS_FILE="${RELEASE_TARGETS_FILE:-${ROOT_DIR}/release-targets.txt}"
+targets=""
+if [ -f "$TARGETS_FILE" ]; then
+  targets="$(sed -e 's/\r$//' -e 's/#.*//' -e 's/[[:space:]]//g' "$TARGETS_FILE" | grep -v '^$' || true)"
+fi
 
 is_excluded() {
   # BLE variants that do not fit on these boards. The RP2040 and Nibble
@@ -31,6 +37,18 @@ grep -rhE '^\[env:' "${MESHCORE_DIR}/variants/" \
   | sed -e 's/\[env://' -e 's/\]//' \
   | while IFS= read -r env; do
       if ! is_excluded "$env"; then
-        printf '%s\n' "$env"
+        if [ -z "$targets" ] || printf '%s\n' "$targets" | grep -qxF "$env"; then
+          printf '%s\n' "$env"
+        fi
       fi
     done
+
+# Every allowlisted environment must exist upstream; fail loudly instead of releasing fewer boards.
+if [ -n "$targets" ]; then
+  while IFS= read -r target; do
+    if ! grep -rqhE "^\[env:${target}\][[:space:]]*\$" "${MESHCORE_DIR}/variants/"; then
+      echo "release-targets.txt: unknown environment ${target}" >&2
+      exit 1
+    fi
+  done <<< "$targets"
+fi

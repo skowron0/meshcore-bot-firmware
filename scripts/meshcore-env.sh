@@ -19,6 +19,8 @@ REPRESENTATIVE_ENVS=(
   RAK_3x72_companion_radio_usb
   Station_G3_ESP32_companion_radio_ble
   wio-e5-mini_companion_radio_usb
+  Xiao_nrf52_companion_radio_usb
+  Xiao_nrf52_companion_radio_ble
 )
 
 meshcore_commit() {

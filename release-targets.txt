@@ -1,0 +1,4 @@
+# Companion environments built by the release workflow, one per line.
+# Leave this file empty (or delete it) to build every companion USB/BLE environment again.
+Xiao_nrf52_companion_radio_usb
+Xiao_nrf52_companion_radio_ble

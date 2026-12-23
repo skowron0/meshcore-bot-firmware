@@ -36,6 +36,8 @@ First release of the skowron0 fork: one firmware image for every node, configure
   `bot greet` text (default "Cześć {user}, miłego dnia!"); `bot greet on|off|reset|<text>`.
   Compiled out on Wio E5 boards (`BOT_GREETING=0`), which have no spare flash.
 - `scripts/update-meshcore.sh` to rebase the patch queue onto a new upstream ref.
+- `release-targets.txt` limits release builds to listed boards; this release ships only the
+  XIAO nRF52840 companions (USB and BLE). Representative CI also builds them.
 - Bot prefs v8; v7 files are migrated on load (added fields take defaults).
 
 ## [cmesh-bot-v0.2.3] - 2026-10-12

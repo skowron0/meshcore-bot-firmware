@@ -15,6 +15,13 @@ Releases are produced by pushing a `cmesh-bot-vX.Y.Z` tag. The
    `SHA256SUMS`, and aggregates everything into a single GitHub Release in draft state,
    ready for you to add release notes and publish.
 
+## Choosing release targets
+
+`release-targets.txt` lists the environments a release builds (currently the XIAO nRF52840
+USB and BLE companions). Add names from `scripts/list-release-companion-envs.sh` to build more
+boards, or leave the file empty to build every companion USB/BLE environment. An unknown name
+fails the release instead of silently skipping a board.
+
 ## Prerequisites
 
 - All PRs for the release are merged to `main`.
